@@ -831,6 +831,9 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
       return KeyEventResult.handled;
     }
 
+    // 后退 / 前进(默认 ⌥⌘← / ⌥⌘→,也认 ⌘[ / ⌘])是应用级快捷键:不能被下面的方向键当成「按词 / 到行首」吃掉
+    if (_isShortcut(KeymapIds.back, event) || _isShortcut(KeymapIds.forward, event)) return KeyEventResult.ignored;
+
     // Navigation: Arrows
     if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
       controller.moveCursor(

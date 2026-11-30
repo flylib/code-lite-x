@@ -171,4 +171,58 @@ public class Prize {
     await tester.pumpWidget(const SizedBox());
     ctrl.dispose();
   });
+
+  testWidgets('Alt+Cmd+Left / Right in the editor go Back / Forward instead of moving the caret; Cmd+Left still goes to line start',
+      (tester) async {
+    final ctrl = CodeEditorController(initialText: 'foo bar baz\n');
+    final calls = <String>[];
+    await tester.binding.setSurfaceSize(const Size(1000, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        // 应用级快捷键(app.dart 用的是同一份按键表)
+        body: CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.arrowLeft, meta: true, alt: true): () => calls.add('back'),
+            const SingleActivator(LogicalKeyboardKey.arrowRight, meta: true, alt: true): () => calls.add('forward'),
+          },
+          child: EditorViewWidget(
+            openTabs: const ['a.txt'],
+            activeFile: 'a.txt',
+            codeContent: ctrl.text,
+            controller: ctrl,
+            onSelectTab: (_) {},
+            onCloseTab: (_) {},
+            onCodeChanged: (_) {},
+            keymap: KeymapStore(mac: true),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText() == 'foo bar baz'));
+    await tester.pump(const Duration(seconds: 1));
+    ctrl.setCursor(const EditorPosition(0, 5));
+
+    Future<void> chord(LogicalKeyboardKey key, {bool alt = false}) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      if (alt) await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(key);
+      if (alt) await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pump();
+    }
+
+    await chord(LogicalKeyboardKey.arrowLeft, alt: true);
+    await chord(LogicalKeyboardKey.arrowRight, alt: true);
+    expect(calls, ['back', 'forward']);
+    expect(ctrl.cursorPosition, const EditorPosition(0, 5), reason: '光标不动,交给后退 / 前进');
+
+    await chord(LogicalKeyboardKey.arrowLeft);
+    expect(ctrl.cursorPosition, const EditorPosition(0, 0), reason: '⌘← 还是到行首');
+    expect(calls, hasLength(2));
+
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpWidget(const SizedBox());
+    ctrl.dispose();
+  });
 }
