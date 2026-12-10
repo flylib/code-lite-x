@@ -36,7 +36,8 @@ class ApiClient {
         _root = initialRoot,
         _git = GitService(initialRoot),
         _github = GitHubService(initialRoot) {
-    _lsp = LspService(initialRoot, launchResolver: _launchFor, sharedLaunchResolver: _sharedLaunchFor);
+    _lsp = LspService(initialRoot, launchResolver: _launchFor, sharedLaunchResolver: _sharedLaunchFor)
+      ..onApplyEdit = _handleApplyEdit;
     _ffi.initialize(initialRoot);
     _attachLsp();
   }
@@ -62,6 +63,17 @@ class ApiClient {
   /// 项目组共用的语言服务器怎么启动(由 PluginManager 设置):第二个参数决定缓存目录(一个组一份)。
   LspLaunch? Function(String group, String dataRoot)? lspSharedLaunchResolver;
   LspLaunch? _sharedLaunchFor(String group, String dataRoot) => lspSharedLaunchResolver?.call(group, dataRoot);
+
+  /// 服务端发来 `workspace/applyEdit`(或客户端落地 `java.apply.workspaceEdit`)时的回调。
+  LspApplyEditHandler? onLspApplyEdit;
+
+  Future<LspApplyEditResult> _handleApplyEdit(Map<String, dynamic> edit, {String? label}) async {
+    final handler = onLspApplyEdit;
+    if (handler == null) {
+      return LspApplyEditResult.failed(tr('未连接工作区编辑处理器', 'No workspace edit handler attached'));
+    }
+    return handler(edit, label: label);
+  }
 
   bool _lspActive = true;
 
@@ -99,6 +111,7 @@ class ApiClient {
     // 旧项目的语言服务器在后台关掉,不阻塞切换。
     final oldLsp = _lsp;
     _lsp = LspService(path, launchResolver: _launchFor, sharedLaunchResolver: _sharedLaunchFor, disabled: singleFile != null)
+      ..onApplyEdit = _handleApplyEdit
       ..setActive(_lspActive);
     _attachLsp();
     oldLsp.dispose();
@@ -179,6 +192,24 @@ class ApiClient {
 
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
+
+  /// 当前已同步给语言服务器的文档版本号(未打开返回 null)。
+  int? lspDocumentVersion(String path) => _lsp.documentVersion(path);
+
+  /// 服务端 URI → 工作区相对路径(工作区外返回 null)。
+  String? lspRelPathFromUri(String uri) => _lsp.relPathFromUri(uri);
+
+  /// 该文件对应的语言服务器是否可用(未降级)。
+  bool hasReadyLspServerFor(String path) => _lsp.hasReadyServerFor(path);
+
+  /// 执行 LSP 命令(`workspace/executeCommand`,含 jdtls 的 `java.apply.workspaceEdit`)。
+  Future<LspApplyEditResult?> lspExecuteCommand(
+    String command,
+    List<Object?>? arguments, {
+    String? path,
+    String? languageGroup,
+  }) =>
+      _lsp.executeCommand(command, arguments, relPath: path, languageGroup: languageGroup);
 
   Future<Map<String, dynamic>> lspStatus() => _lsp.status();
 

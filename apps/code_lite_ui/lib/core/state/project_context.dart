@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatf
 import '../../features/bottom_tools/bottom_tools_widget.dart' show BottomToolTab;
 import '../../features/build_tools/build_tools_store.dart';
 import '../../features/editor/editor_session_manager.dart';
+import '../../features/editor/workspace_edit.dart';
 import '../../features/git/branch_actions.dart';
 import '../../features/git/branch_store.dart';
 import '../../features/git/git_log_store.dart';
@@ -63,6 +64,7 @@ class ProjectContext {
     required this.client,
     required this.sessions,
     required this.workspace,
+    required this.workspaceEdit,
     required this.terminals,
     required this.gitLog,
     required this.branches,
@@ -71,6 +73,7 @@ class ProjectContext {
     required this.build,
     required this.make,
   }) {
+    client.onLspApplyEdit = (edit, {label}) => workspaceEdit.applyJson(edit);
     workspace.addListener(_onWorkspaceChanged);
     branches.onChanged = _onRepoChanged;
     build.addListener(_onBuildToolsChanged);
@@ -90,6 +93,12 @@ class ProjectContext {
       loadRecent: services.loadRecent,
       saveRecent: services.saveRecent,
     );
+    final workspaceEdit = WorkspaceEditApplier(
+      client: client,
+      sessions: sessions,
+      rootPath: () => workspace.rootPath ?? client.rootPath,
+      onWorkspaceMutated: workspace.load,
+    );
     final terminals = TerminalStore(client);
     final branches = BranchStore(client);
     final layout = services.layout;
@@ -99,6 +108,7 @@ class ProjectContext {
       client: client,
       sessions: sessions,
       workspace: workspace,
+      workspaceEdit: workspaceEdit,
       terminals: terminals,
       gitLog: GitLogStore(client),
       branches: branches,
@@ -154,6 +164,7 @@ class ProjectContext {
   final ApiClient client;
   final EditorSessionManager sessions;
   final WorkspaceStore workspace;
+  final WorkspaceEditApplier workspaceEdit;
   final TerminalStore terminals;
   final GitLogStore gitLog;
   final BranchStore branches;

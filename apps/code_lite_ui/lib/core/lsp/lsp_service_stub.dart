@@ -5,7 +5,28 @@ import 'dart:async';
 
 import 'lsp_common.dart';
 
-export 'lsp_common.dart' show LspDiagnosticsEvent, LspTextChange, LspLaunch, LspLaunchResolver;
+export 'lsp_common.dart'
+    show
+        LspDiagnosticsEvent,
+        LspTextChange,
+        LspLaunch,
+        LspLaunchResolver,
+        LspLocation,
+        LspWorkspaceSymbol,
+        LspRpcResult,
+        LspPosition,
+        LspRange,
+        LspTextEdit,
+        LspApplyEditResult,
+        LspApplyEditHandler,
+        LspDocumentChange,
+        LspTextDocumentEdit,
+        LspCreateFile,
+        LspRenameFile,
+        LspDeleteFile,
+        LspWorkspaceEdit,
+        validateAndSortTextEdits,
+        applyTextEdits;
 
 class LspService {
   LspService(
@@ -29,6 +50,22 @@ class LspService {
   final Duration initializeTimeout;
 
   static const int maxRestarts = 3;
+
+  static const Duration hoverTimeout = Duration(seconds: 2);
+  static const Duration definitionTimeout = Duration(seconds: 3);
+  static const Duration codeActionTimeout = Duration(seconds: 5);
+  static const Duration renameTimeout = Duration(seconds: 5);
+  static const Duration formattingTimeout = Duration(seconds: 5);
+  static const Duration referencesTimeout = Duration(seconds: 5);
+  static const Duration executeCommandTimeout = Duration(seconds: 5);
+
+  LspApplyEditHandler? onApplyEdit;
+
+  int? documentVersion(String relPath) => null;
+
+  String? relPathFromUri(String uri) => null;
+
+  bool hasReadyServerFor(String relPath) => false;
 
   final StreamController<LspDiagnosticsEvent> _events = StreamController<LspDiagnosticsEvent>.broadcast();
   final Set<String> _open = {};
@@ -78,6 +115,14 @@ class LspService {
   Future<LspLocation?> definition(String relPath, String text, int line, int col) async => null;
 
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async => const [];
+
+  Future<LspApplyEditResult?> executeCommand(
+    String command,
+    List<Object?>? arguments, {
+    String? relPath,
+    String? languageGroup,
+  }) async =>
+      null;
 
   Future<Map<String, dynamic>> status() async => {'servers': <Map<String, dynamic>>[]};
 

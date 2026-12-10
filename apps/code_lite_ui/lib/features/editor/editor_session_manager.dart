@@ -147,15 +147,42 @@ class EditorSessionManager extends ChangeNotifier with DisposeSafeNotifier {
   /// 平时只发这段时间的改动(增量);整篇重新载入过、改动太多或服务端还没有这份文档时才发全文。
   void _scheduleDidChange(String path) {
     _didChangeTimers[path]?.cancel();
-    _didChangeTimers[path] = Timer(const Duration(milliseconds: 300), () async {
-      _didChangeTimers.remove(path);
-      final tab = _tabs[path];
-      final changes = _pendingChanges.remove(path) ?? const <LspTextChange>[];
-      final full = _needFullSync.remove(path);
-      if (tab == null) return;
-      if (!full && await client.lspDidChangeIncremental(path, changes)) return;
-      client.lspDidChange(path, tab.controller.text);
-    });
+    _didChangeTimers[path] = Timer(const Duration(milliseconds: 300), () => flushLspSync(path));
+  }
+
+  /// 立刻把 [path] 积压的防抖改动发给语言服务器(在发起 hover / codeAction / rename / formatting 前调用)。
+  Future<void> flushLspSync(String path) async {
+    _didChangeTimers.remove(path)?.cancel();
+    final tab = _tabs[path];
+    final changes = _pendingChanges.remove(path) ?? const <LspTextChange>[];
+    final full = _needFullSync.remove(path);
+    if (tab == null || tab.loadError != null) return;
+    if (!full && changes.isEmpty) return;
+    if (!full && await client.lspDidChangeIncremental(path, changes)) return;
+    await client.lspDidChange(path, tab.controller.text);
+  }
+
+  /// 查找打开着的标签:兼容相对路径与绝对路径。
+  EditorTabState? findTab(String path, {String? root}) {
+    final direct = _tabs[path];
+    if (direct != null) return direct;
+    final base = root ?? client.rootPath;
+    final target = absoluteFilePath(base, path);
+    for (final e in _tabs.entries) {
+      if (isSpecialTab(e.key)) continue;
+      if (absoluteFilePath(base, e.key) == target) return e.value;
+    }
+    return null;
+  }
+
+  /// 该文件是否有尚未同步给语言服务器的本地编辑(存在防抖定时器或积压改动)。
+  bool hasPendingLspSync(String path, {String? root}) {
+    final tab = findTab(path, root: root);
+    if (tab == null) return false;
+    final key = tab.filePath;
+    return _didChangeTimers.containsKey(key) ||
+        (_pendingChanges[key]?.isNotEmpty ?? false) ||
+        _needFullSync.contains(key);
   }
 
   void _queueChange(String path, EditorTextChange c) {

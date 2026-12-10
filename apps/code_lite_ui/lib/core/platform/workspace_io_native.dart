@@ -91,12 +91,31 @@ Future<String?> createEmptyFile(String root, String relPath) async {
 /// 文件或目录改名 / 挪到 [to](绝对路径)。[to] 已经有东西时不覆盖。成功返回 null,失败返回原因。
 /// 只改大小写(`foo.txt` → `Foo.txt`)在不分大小写的磁盘上「已存在」的是它自己,照样改。
 Future<String?> renamePath(String from, String to) async {
+  return movePath(from, to);
+}
+
+/// 文件或目录改名 / 挪到 [to](绝对路径),自动补父目录。[overwrite] 为 true 时允许覆盖已有目标文件。
+Future<String?> movePath(String from, String to, {bool overwrite = false}) async {
   final type = await FileSystemEntity.type(from, followLinks: false);
   if (type == FileSystemEntityType.notFound) return tr('找不到: $from', 'Not found: $from');
-  if (from.toLowerCase() != to.toLowerCase() && await FileSystemEntity.type(to, followLinks: false) != FileSystemEntityType.notFound) {
-    return tr('已存在: ${to.split('/').last}', 'Already exists: ${to.split('/').last}');
+  final targetType = await FileSystemEntity.type(to, followLinks: false);
+  if (from.toLowerCase() != to.toLowerCase() && targetType != FileSystemEntityType.notFound) {
+    if (!overwrite) {
+      return tr('已存在: ${to.split('/').last}', 'Already exists: ${to.split('/').last}');
+    }
+    try {
+      if (targetType == FileSystemEntityType.directory) {
+        await Directory(to).delete(recursive: true);
+      } else {
+        await File(to).delete();
+      }
+    } on FileSystemException catch (e) {
+      return e.osError?.message ?? e.message;
+    }
   }
   try {
+    final parent = File(to).parent;
+    if (!await parent.exists()) await parent.create(recursive: true);
     switch (type) {
       case FileSystemEntityType.directory:
         await Directory(from).rename(to);
@@ -104,6 +123,47 @@ Future<String?> renamePath(String from, String to) async {
         await Link(from).rename(to);
       default:
         await File(from).rename(to);
+    }
+    return null;
+  } on FileSystemException catch (e) {
+    return e.osError?.message ?? e.message;
+  }
+}
+
+/// 创建空文件(绝对路径,自动补父目录)。用于 LSP CreateFile。
+Future<String?> createFileAt(String path, {bool overwrite = false, bool ignoreIfExists = false}) async {
+  final existing = await FileSystemEntity.type(path, followLinks: false);
+  if (existing != FileSystemEntityType.notFound) {
+    if (ignoreIfExists && !overwrite) return null;
+    if (!overwrite) return tr('已存在: ${path.split('/').last}', 'Already exists: ${path.split('/').last}');
+    if (existing == FileSystemEntityType.directory) {
+      return tr('目标是目录: ${path.split('/').last}', 'Target is a directory: ${path.split('/').last}');
+    }
+  }
+  try {
+    final file = File(path);
+    await file.create(recursive: true);
+    if (overwrite) await file.writeAsString('');
+    return null;
+  } on FileSystemException catch (e) {
+    return e.osError?.message ?? e.message;
+  }
+}
+
+/// 删除文件或目录(绝对路径)。用于 LSP DeleteFile。
+Future<String?> deletePath(String path, {bool recursive = false, bool ignoreIfNotExists = false}) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) {
+    return ignoreIfNotExists ? null : tr('找不到: ${path.split('/').last}', 'Not found: ${path.split('/').last}');
+  }
+  try {
+    switch (type) {
+      case FileSystemEntityType.directory:
+        await Directory(path).delete(recursive: recursive);
+      case FileSystemEntityType.link:
+        await Link(path).delete();
+      default:
+        await File(path).delete();
     }
     return null;
   } on FileSystemException catch (e) {

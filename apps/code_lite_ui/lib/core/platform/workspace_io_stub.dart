@@ -12,6 +12,15 @@ Future<String?> pickProject() async => null;
 
 Future<String?> renamePath(String from, String to) async => tr('web 预览不支持改名', 'Renaming is not supported in the web preview');
 
+Future<String?> movePath(String from, String to, {bool overwrite = false}) async =>
+    tr('web 预览不支持改名', 'Renaming is not supported in the web preview');
+
+Future<String?> createFileAt(String path, {bool overwrite = false, bool ignoreIfExists = false}) async =>
+    tr('web 预览不支持创建文件', 'Creating files is not supported in the web preview');
+
+Future<String?> deletePath(String path, {bool recursive = false, bool ignoreIfNotExists = false}) async =>
+    tr('web 预览不支持删除文件', 'Deleting files is not supported in the web preview');
+
 Future<bool> directoryExists(String path) async => false;
 
 Future<bool> fileExists(String path) async => false;

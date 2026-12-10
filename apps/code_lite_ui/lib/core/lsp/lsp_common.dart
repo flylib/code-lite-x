@@ -103,6 +103,353 @@ class LspDiagnosticsEvent {
 }
 
 // ===========================================================================
+// LSP 通用请求结果 / TextEdit / WorkspaceEdit
+// ===========================================================================
+
+/// JSON-RPC 请求的原始应答(区分正常结果与错误码,例如 -32601 Method not found)。
+class LspRpcResult {
+  const LspRpcResult({this.result, this.errorCode, this.errorMessage, this.timedOut = false});
+
+  final Object? result;
+  final int? errorCode;
+  final String? errorMessage;
+  final bool timedOut;
+
+  bool get hasError => errorCode != null;
+  bool get isMethodNotFound => errorCode == -32601;
+}
+
+/// LSP 位置(行、列均从 0 起,列按 UTF-16 码元计)。
+class LspPosition implements Comparable<LspPosition> {
+  const LspPosition(this.line, this.character);
+
+  final int line;
+  final int character;
+
+  factory LspPosition.fromJson(Map<Object?, Object?> json) => LspPosition(
+        (json['line'] as num?)?.toInt() ?? 0,
+        (json['character'] as num?)?.toInt() ?? 0,
+      );
+
+  Map<String, Object?> toJson() => {'line': line, 'character': character};
+
+  @override
+  int compareTo(LspPosition other) {
+    final l = line.compareTo(other.line);
+    return l != 0 ? l : character.compareTo(other.character);
+  }
+
+  bool operator <(LspPosition other) => compareTo(other) < 0;
+  bool operator <=(LspPosition other) => compareTo(other) <= 0;
+  bool operator >(LspPosition other) => compareTo(other) > 0;
+  bool operator >=(LspPosition other) => compareTo(other) >= 0;
+
+  @override
+  bool operator ==(Object other) => other is LspPosition && other.line == line && other.character == character;
+
+  @override
+  int get hashCode => Object.hash(line, character);
+
+  @override
+  String toString() => '$line:$character';
+}
+
+/// LSP 范围([start]..[end])。
+class LspRange {
+  const LspRange(this.start, this.end);
+
+  final LspPosition start;
+  final LspPosition end;
+
+  factory LspRange.fromJson(Map<Object?, Object?> json) => LspRange(
+        LspPosition.fromJson((json['start'] as Map?) ?? const {}),
+        LspPosition.fromJson((json['end'] as Map?) ?? const {}),
+      );
+
+  Map<String, Object?> toJson() => {'start': start.toJson(), 'end': end.toJson()};
+
+  bool get isEmpty => start == end;
+
+  @override
+  bool operator ==(Object other) => other is LspRange && other.start == start && other.end == end;
+
+  @override
+  int get hashCode => Object.hash(start, end);
+
+  @override
+  String toString() => '$start..$end';
+}
+
+/// 一条 LSP TextEdit:把 [range] 替换为 [newText]。
+class LspTextEdit {
+  const LspTextEdit(this.range, this.newText);
+
+  final LspRange range;
+  final String newText;
+
+  factory LspTextEdit.fromJson(Map<Object?, Object?> json) => LspTextEdit(
+        LspRange.fromJson((json['range'] as Map?) ?? const {}),
+        json['newText'] as String? ?? '',
+      );
+
+  Map<String, Object?> toJson() => {'range': range.toJson(), 'newText': newText};
+
+  @override
+  bool operator ==(Object other) => other is LspTextEdit && other.range == range && other.newText == newText;
+
+  @override
+  int get hashCode => Object.hash(range, newText);
+}
+
+/// `workspace/applyEdit` 与客户端落地 WorkspaceEdit 的结果。
+class LspApplyEditResult {
+  const LspApplyEditResult({
+    required this.applied,
+    this.failureReason,
+    this.editedFiles = 0,
+    this.editedCount = 0,
+  });
+
+  const LspApplyEditResult.ok({this.editedFiles = 0, this.editedCount = 0})
+      : applied = true,
+        failureReason = null;
+
+  const LspApplyEditResult.failed(String reason)
+      : applied = false,
+        failureReason = reason,
+        editedFiles = 0,
+        editedCount = 0;
+
+  final bool applied;
+  final String? failureReason;
+  final int editedFiles;
+  final int editedCount;
+
+  Map<String, Object?> toJson() => {
+        'applied': applied,
+        if (failureReason != null) 'failureReason': failureReason,
+      };
+}
+
+typedef LspApplyEditHandler = Future<LspApplyEditResult> Function(Map<String, dynamic> edit, {String? label});
+
+/// `WorkspaceEdit.documentChanges` 的一项。
+sealed class LspDocumentChange {
+  const LspDocumentChange();
+}
+
+class LspTextDocumentEdit extends LspDocumentChange {
+  const LspTextDocumentEdit({required this.uri, this.version, required this.edits});
+
+  final String uri;
+  final int? version;
+  final List<LspTextEdit> edits;
+}
+
+class LspCreateFile extends LspDocumentChange {
+  const LspCreateFile({required this.uri, this.overwrite = false, this.ignoreIfExists = false});
+
+  final String uri;
+  final bool overwrite;
+  final bool ignoreIfExists;
+}
+
+class LspRenameFile extends LspDocumentChange {
+  const LspRenameFile({
+    required this.oldUri,
+    required this.newUri,
+    this.overwrite = false,
+    this.ignoreIfExists = false,
+  });
+
+  final String oldUri;
+  final String newUri;
+  final bool overwrite;
+  final bool ignoreIfExists;
+}
+
+class LspDeleteFile extends LspDocumentChange {
+  const LspDeleteFile({required this.uri, this.recursive = false, this.ignoreIfNotExists = false});
+
+  final String uri;
+  final bool recursive;
+  final bool ignoreIfNotExists;
+}
+
+/// 解析后的 LSP WorkspaceEdit。按 LSP 规范,同时存在 [documentChanges] 与 [changes] 时优先用 [documentChanges]。
+class LspWorkspaceEdit {
+  const LspWorkspaceEdit({this.changes, this.documentChanges});
+
+  final Map<String, List<LspTextEdit>>? changes;
+  final List<LspDocumentChange>? documentChanges;
+
+  factory LspWorkspaceEdit.fromJson(Map<Object?, Object?> json) {
+    List<LspDocumentChange>? docChanges;
+    final rawDocChanges = json['documentChanges'];
+    if (rawDocChanges is List) {
+      docChanges = [];
+      for (final item in rawDocChanges) {
+        if (item is! Map) continue;
+        final kind = item['kind'];
+        if (kind == 'create') {
+          final uri = item['uri'];
+          final opts = item['options'] as Map?;
+          if (uri is String) {
+            docChanges.add(LspCreateFile(
+              uri: uri,
+              overwrite: opts?['overwrite'] == true,
+              ignoreIfExists: opts?['ignoreIfExists'] == true,
+            ));
+          }
+        } else if (kind == 'rename') {
+          final oldUri = item['oldUri'];
+          final newUri = item['newUri'];
+          final opts = item['options'] as Map?;
+          if (oldUri is String && newUri is String) {
+            docChanges.add(LspRenameFile(
+              oldUri: oldUri,
+              newUri: newUri,
+              overwrite: opts?['overwrite'] == true,
+              ignoreIfExists: opts?['ignoreIfExists'] == true,
+            ));
+          }
+        } else if (kind == 'delete') {
+          final uri = item['uri'];
+          final opts = item['options'] as Map?;
+          if (uri is String) {
+            docChanges.add(LspDeleteFile(
+              uri: uri,
+              recursive: opts?['recursive'] == true,
+              ignoreIfNotExists: opts?['ignoreIfNotExists'] == true,
+            ));
+          }
+        } else if (item['textDocument'] is Map && item['edits'] is List) {
+          final td = item['textDocument'] as Map;
+          final uri = td['uri'];
+          if (uri is! String) continue;
+          final v = td['version'];
+          final edits = [
+            for (final e in item['edits'] as List)
+              if (e is Map) LspTextEdit.fromJson(e),
+          ];
+          docChanges.add(LspTextDocumentEdit(
+            uri: uri,
+            version: v is num ? v.toInt() : null,
+            edits: edits,
+          ));
+        }
+      }
+    }
+
+    Map<String, List<LspTextEdit>>? changes;
+    final rawChanges = json['changes'];
+    if (rawChanges is Map) {
+      changes = {};
+      for (final entry in rawChanges.entries) {
+        final uri = entry.key;
+        final list = entry.value;
+        if (uri is! String || list is! List) continue;
+        changes[uri] = [
+          for (final e in list)
+            if (e is Map) LspTextEdit.fromJson(e),
+        ];
+      }
+    }
+
+    return LspWorkspaceEdit(changes: changes, documentChanges: docChanges);
+  }
+
+  /// 展平为统一的操作序列(优先 [documentChanges])。
+  List<LspDocumentChange> get operations {
+    if (documentChanges != null) return documentChanges!;
+    if (changes == null) return const [];
+    return [
+      for (final e in changes!.entries) LspTextDocumentEdit(uri: e.key, edits: e.value),
+    ];
+  }
+
+  /// 涉及的所有 URI(用于多项目共用服务端时定位归属项目)。
+  List<String> get uris {
+    final out = <String>[];
+    for (final op in operations) {
+      switch (op) {
+        case LspTextDocumentEdit(:final uri):
+          out.add(uri);
+        case LspCreateFile(:final uri):
+          out.add(uri);
+        case LspRenameFile(:final oldUri, :final newUri):
+          out
+            ..add(oldUri)
+            ..add(newUri);
+        case LspDeleteFile(:final uri):
+          out.add(uri);
+      }
+    }
+    return out;
+  }
+
+  bool get isEmpty => operations.isEmpty;
+}
+
+/// 校验一组 [LspTextEdit] 并按「起点升序、终点升序、原始下标升序」排序。
+/// 发现逆序范围(`start > end`)或重叠范围时抛出 [FormatException]。
+///
+/// 同位置的多个插入(空范围)不视为重叠,按原数组顺序保留;倒序应用时后一项先插、前一项后插,
+/// 最终结果里仍保持 LSP 规范要求的原数组顺序。
+List<LspTextEdit> validateAndSortTextEdits(List<LspTextEdit> edits) {
+  if (edits.isEmpty) return const [];
+  final indexed = <(int, LspTextEdit)>[];
+  for (var i = 0; i < edits.length; i++) {
+    final e = edits[i];
+    if (e.range.start > e.range.end) {
+      throw FormatException('Invalid text edit range: ${e.range}');
+    }
+    indexed.add((i, e));
+  }
+  indexed.sort((a, b) {
+    final s = a.$2.range.start.compareTo(b.$2.range.start);
+    if (s != 0) return s;
+    final e = a.$2.range.end.compareTo(b.$2.range.end);
+    if (e != 0) return e;
+    return a.$1.compareTo(b.$1);
+  });
+  for (var i = 1; i < indexed.length; i++) {
+    final prev = indexed[i - 1].$2;
+    final curr = indexed[i].$2;
+    if (prev.range.end > curr.range.start) {
+      throw FormatException('Overlapping text edits: ${prev.range} and ${curr.range}');
+    }
+  }
+  return [for (final item in indexed) item.$2];
+}
+
+(int, int) _clampLineCol(List<String> lines, LspPosition pos) {
+  if (pos.line < 0) return (0, 0);
+  if (pos.line >= lines.length) return (lines.length - 1, lines.last.length);
+  return (pos.line, pos.character.clamp(0, lines[pos.line].length));
+}
+
+/// 纯函数:把一组 LSP [edits] 校验并按起点倒序应用到 [text]。
+/// 重叠或非法范围会抛出 [FormatException]。超出文档末尾的行列会自动夹紧到末尾。
+String applyTextEdits(String text, List<LspTextEdit> edits) {
+  if (edits.isEmpty) return text;
+  final sorted = validateAndSortTextEdits(edits);
+  final lines = text.split('\n');
+  for (var i = sorted.length - 1; i >= 0; i--) {
+    final e = sorted[i];
+    final (sl, sc) = _clampLineCol(lines, e.range.start);
+    final (el, ec) = _clampLineCol(lines, e.range.end);
+    final prefix = lines[sl].substring(0, sc);
+    final suffix = lines[el].substring(ec);
+    final pieces = e.newText.split('\n');
+    pieces[0] = '$prefix${pieces[0]}';
+    pieces[pieces.length - 1] = '${pieces.last}$suffix';
+    lines.replaceRange(sl, el + 1, pieces);
+  }
+  return lines.join('\n');
+}
+
+// ===========================================================================
 // 语言路由
 // ===========================================================================
 

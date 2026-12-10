@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:code_lite_ui/core/client/api_client.dart';
 import 'package:code_lite_ui/core/lsp/lsp_common.dart';
 import 'package:code_lite_ui/core/lsp/lsp_service.dart';
+import 'package:code_lite_ui/features/editor/editor_session_manager.dart';
+import 'package:code_lite_ui/features/editor/workspace_edit.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // 假语言服务端:真实的 Content-Length JSON-RPC。
@@ -20,6 +23,8 @@ int? expected;
 bool cfgOk = false, progressOk = false, unknownOk = false;
 String rootPath = '';
 late List<String> args;
+Map<String, Object?> initCapabilities = const {};
+final Map<Object, Object> pendingApply = {};
 
 /// 工作区目录数(initialize 的 workspaceFolders,随 didChangeWorkspaceFolders 增减):验证项目组共用。
 int folders = 0;
@@ -80,6 +85,15 @@ void handle(Map msg) {
       progressOk = msg.containsKey('result') && msg['result'] == null;
     } else if (id == 'unk-1') {
       unknownOk = (msg['error'] as Map?)?['code'] == -32601;
+    } else if (pendingApply.containsKey(id)) {
+      final origId = pendingApply.remove(id)!;
+      final res = msg['result'];
+      if (res is Map && res['applied'] == true) {
+        send({'id': origId, 'result': res});
+      } else {
+        final reason = res is Map ? (res['failureReason'] ?? 'rejected') : 'rejected';
+        send({'id': origId, 'error': {'code': -32000, 'message': '$reason'}});
+      }
     }
     return;
   }
@@ -88,12 +102,14 @@ void handle(Map msg) {
     case 'initialize':
       rootPath = Uri.parse(params['rootUri'] as String).toFilePath();
       folders = (params['workspaceFolders'] as List?)?.length ?? 0;
+      initCapabilities = (params['capabilities'] as Map?)?.cast<String, Object?>() ?? const {};
       send({
         'id': id,
         'result': {
           'capabilities': {
             'textDocumentSync': args.contains('--incremental') ? {'openClose': true, 'change': 2} : 1,
             'documentSymbolProvider': true,
+            'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
         },
@@ -152,6 +168,47 @@ void handle(Map msg) {
           },
         ],
       });
+    case 'workspace/executeCommand':
+      final cmd = params['command'] as String? ?? '';
+      final cmdArgs = (params['arguments'] as List?) ?? const [];
+      if (cmd == 'test.checkCaps') {
+        final td = (initCapabilities['textDocument'] as Map?) ?? const {};
+        final ws = (initCapabilities['workspace'] as Map?) ?? const {};
+        final wsEdit = (ws['workspaceEdit'] as Map?) ?? const {};
+        final codeAction = (td['codeAction'] as Map?) ?? const {};
+        final hover = (td['hover'] as Map?) ?? const {};
+        final rename = (td['rename'] as Map?) ?? const {};
+        final missing = <String>[
+          if (!((hover['contentFormat'] as List?)?.contains('markdown') ?? false)) 'hover.markdown',
+          if (codeAction['dataSupport'] != true) 'codeAction.dataSupport',
+          if (!(((codeAction['resolveSupport'] as Map?)?['properties'] as List?)?.contains('edit') ?? false)) 'codeAction.resolveSupport',
+          if (rename['prepareSupport'] != true) 'rename.prepareSupport',
+          if (!td.containsKey('formatting')) 'formatting',
+          if (!td.containsKey('rangeFormatting')) 'rangeFormatting',
+          if (!td.containsKey('references')) 'references',
+          if (ws['applyEdit'] != true) 'workspace.applyEdit',
+          if (wsEdit['documentChanges'] != true) 'workspace.workspaceEdit.documentChanges',
+          if (!((wsEdit['resourceOperations'] as List?)?.contains('rename') ?? false)) 'workspace.workspaceEdit.rename',
+          if (!ws.containsKey('executeCommand')) 'workspace.executeCommand',
+        ];
+        if (missing.isEmpty) {
+          send({'id': id, 'result': null});
+        } else {
+          send({'id': id, 'error': {'code': -32000, 'message': 'missing: ${missing.join(', ')}'}});
+        }
+      } else if (cmd == 'test.applyEdit') {
+        final reqId = 'apply-$id';
+        pendingApply[reqId] = id;
+        send({
+          'id': reqId,
+          'method': 'workspace/applyEdit',
+          'params': {'label': 'fake edit', 'edit': cmdArgs.first},
+        });
+      } else if (cmd == 'test.unsupported') {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else {
+        send({'id': id, 'result': null});
+      }
     case 'workspace/didChangeWorkspaceFolders':
       final event = params['event'] as Map;
       folders += (event['added'] as List).length - (event['removed'] as List).length;
@@ -1236,4 +1293,142 @@ int main(int argc, char **argv) {
       expectMessage: 'undeclared',
     );
   }, skip: hasClangd ? false : 'clangd not installed', timeout: const Timeout(Duration(seconds: 150)));
+
+  group('Phase 1: capabilities, executeCommand & reverse workspace/applyEdit', () {
+    test('initialize 声明全部所需客户端能力，且 -32601 平滑降级', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_caps_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        await lsp.didOpen('lib.rs', 'fn main() {}');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        final capRes = await lsp.executeCommand('test.checkCaps', const [], relPath: 'lib.rs');
+        expect(capRes?.applied, isTrue, reason: capRes?.failureReason);
+
+        // -32601 平滑降级返回 null，不抛错
+        final unsupported = await lsp.executeCommand('test.unsupported', const [], relPath: 'lib.rs');
+        expect(unsupported, isNull);
+      } finally {
+        await lsp.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('假服务端反向发 workspace/applyEdit（多文件 + RenameFile），版本不符整批拒绝，一步撤销还原', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_apply_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      File('${root.path}/Foo.rs').writeAsStringSync('struct Foo {\n  a: Foo,\n}');
+      File('${root.path}/main.rs').writeAsStringSync('use Foo;\nfn main() {}');
+
+      final client = ApiClient(initialRoot: root.path);
+      final sessions = EditorSessionManager(client: client)..autosave = false;
+      final applier = WorkspaceEditApplier(client: client, sessions: sessions, rootPath: () => root.path);
+      // 直接挂载带 fakeServer 的 LspService 到同一临时目录来验证完整闭环
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      // 把 sessions 和 applier 的版本检查连到这个 lsp
+      final events = <LspDiagnosticsEvent>[];
+      final sub = lsp.diagnostics.listen(events.add);
+      try {
+        final tabFoo = await sessions.openFile('Foo.rs');
+        await lsp.didOpen('Foo.rs', tabFoo.controller.text);
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        // 把 lsp.onApplyEdit 接到 applier（用 lsp 的 documentVersion 做版本校验）
+        lsp.onApplyEdit = (edit, {label}) async {
+          final parsed = LspWorkspaceEdit.fromJson(edit);
+          for (final op in parsed.operations) {
+            if (op is LspTextDocumentEdit && op.version != null) {
+              final rel = lsp.relPathFromUri(op.uri);
+              if (rel == null || lsp.documentVersion(rel) != op.version) {
+                return const LspApplyEditResult.failed('version mismatch');
+              }
+            }
+          }
+          return applier.apply(parsed);
+        };
+
+        String u(String rel) => Uri.file('${root.path}/$rel').toString();
+
+        // 1) 版本不符：服务端应收到 applied=false，且任何文件都不应被改
+        final bad = await lsp.executeCommand('test.applyEdit', [
+          {
+            'documentChanges': [
+              {
+                'textDocument': {'uri': u('main.rs'), 'version': null},
+                'edits': [
+                  {'range': {'start': {'line': 0, 'character': 4}, 'end': {'line': 0, 'character': 7}}, 'newText': 'Bar'},
+                ],
+              },
+              {
+                'textDocument': {'uri': u('Foo.rs'), 'version': 42},
+                'edits': [
+                  {'range': {'start': {'line': 0, 'character': 7}, 'end': {'line': 0, 'character': 10}}, 'newText': 'Bar'},
+                ],
+              },
+            ],
+          },
+        ], relPath: 'Foo.rs');
+        expect(bad?.applied, isFalse);
+        expect(tabFoo.controller.text, 'struct Foo {\n  a: Foo,\n}');
+        expect(File('${root.path}/main.rs').readAsStringSync(), 'use Foo;\nfn main() {}');
+
+        // 2) 正确版本 + 多文件 + RenameFile：打开的和未打开的都改对，标签跟到新路径
+        final good = await lsp.executeCommand('test.applyEdit', [
+          {
+            'documentChanges': [
+              {
+                'textDocument': {'uri': u('Foo.rs'), 'version': 1},
+                'edits': [
+                  {'range': {'start': {'line': 0, 'character': 7}, 'end': {'line': 0, 'character': 10}}, 'newText': 'Bar'},
+                  {'range': {'start': {'line': 1, 'character': 5}, 'end': {'line': 1, 'character': 8}}, 'newText': 'Bar'},
+                ],
+              },
+              {
+                'kind': 'rename',
+                'oldUri': u('Foo.rs'),
+                'newUri': u('Bar.rs'),
+              },
+              {
+                'textDocument': {'uri': u('main.rs'), 'version': null},
+                'edits': [
+                  {'range': {'start': {'line': 0, 'character': 4}, 'end': {'line': 0, 'character': 7}}, 'newText': 'Bar'},
+                ],
+              },
+            ],
+          },
+        ], relPath: 'Foo.rs');
+        expect(good?.applied, isTrue, reason: good?.failureReason);
+        expect(File('${root.path}/Foo.rs').existsSync(), isFalse);
+        expect(File('${root.path}/Bar.rs').readAsStringSync(), 'struct Bar {\n  a: Bar,\n}');
+        expect(File('${root.path}/main.rs').readAsStringSync(), 'use Bar;\nfn main() {}');
+        expect(sessions.openPaths, ['Bar.rs']);
+
+        // 3) 一次 ⌘Z 撤销整批两处替换
+        final barTab = sessions.tabs['Bar.rs']!;
+        expect(barTab.controller.undo(), isTrue);
+        expect(barTab.controller.text, 'struct Foo {\n  a: Foo,\n}');
+      } finally {
+        await sub.cancel();
+        sessions.dispose();
+        await lsp.dispose();
+        await client.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+  });
 }

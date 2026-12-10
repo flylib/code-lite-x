@@ -19,7 +19,28 @@ import '../ffi/rust_syntax.dart' show rustOutline;
 import '../l10n/l10n.dart';
 import 'lsp_common.dart';
 
-export 'lsp_common.dart' show LspDiagnosticsEvent, LspTextChange, LspLaunch, LspLaunchResolver;
+export 'lsp_common.dart'
+    show
+        LspDiagnosticsEvent,
+        LspTextChange,
+        LspLaunch,
+        LspLaunchResolver,
+        LspLocation,
+        LspWorkspaceSymbol,
+        LspRpcResult,
+        LspPosition,
+        LspRange,
+        LspTextEdit,
+        LspApplyEditResult,
+        LspApplyEditHandler,
+        LspDocumentChange,
+        LspTextDocumentEdit,
+        LspCreateFile,
+        LspRenameFile,
+        LspDeleteFile,
+        LspWorkspaceEdit,
+        validateAndSortTextEdits,
+        applyTextEdits;
 
 enum _State { starting, running, missing, crashed, suspended }
 
@@ -41,7 +62,7 @@ class _Proc {
 
   final Process process;
   final LspFrameParser parser = LspFrameParser();
-  final Map<int, Completer<Object?>> pending = {};
+  final Map<int, Completer<LspRpcResult>> pending = {};
   final List<String> stderrTail = [];
   StreamSubscription<List<int>>? stdoutSub;
   StreamSubscription<List<int>>? stderrSub;
@@ -60,21 +81,26 @@ class _Proc {
 
   void notify(String method, [Object? params]) => send({'method': method, if (params != null) 'params': params});
 
-  Future<Object?> request(String method, Object? params, Duration timeout) {
-    if (exited) return Future.value(null);
+  Future<LspRpcResult> requestRaw(String method, Object? params, Duration timeout) {
+    if (exited) return Future.value(const LspRpcResult());
     final id = nextId++;
-    final c = Completer<Object?>();
+    final c = Completer<LspRpcResult>();
     pending[id] = c;
     send({'id': id, 'method': method, if (params != null) 'params': params});
     return c.future.timeout(timeout, onTimeout: () {
       pending.remove(id);
-      return null;
+      return const LspRpcResult(timedOut: true);
     });
+  }
+
+  Future<Object?> request(String method, Object? params, Duration timeout) async {
+    final r = await requestRaw(method, params, timeout);
+    return r.hasError ? null : r.result;
   }
 
   void failPending() {
     for (final c in pending.values) {
-      if (!c.isCompleted) c.complete(null);
+      if (!c.isCompleted) c.complete(const LspRpcResult());
     }
     pending.clear();
   }
@@ -108,6 +134,9 @@ class _Server {
 
   /// 服务端声明的文档同步方式(initialize 返回的 textDocumentSync):1 整篇,2 增量。
   int syncKind = 1;
+
+  /// 服务端在 initialize 里返回的 capabilities。
+  Map<String, Object?> capabilities = const {};
 
   /// 插件提供的启动环境与超时(由插件接管时)。
   Map<String, String> env = const {};
@@ -230,6 +259,42 @@ class LspService {
 
   /// 崩溃后最多重启次数,超过即停在降级模式。
   static const int maxRestarts = 3;
+
+  static const Duration hoverTimeout = Duration(seconds: 2);
+  static const Duration definitionTimeout = Duration(seconds: 3);
+  static const Duration codeActionTimeout = Duration(seconds: 5);
+  static const Duration renameTimeout = Duration(seconds: 5);
+  static const Duration formattingTimeout = Duration(seconds: 5);
+  static const Duration referencesTimeout = Duration(seconds: 5);
+  static const Duration executeCommandTimeout = Duration(seconds: 5);
+
+  /// 服务端发来 `workspace/applyEdit`(或客户端落地 `java.apply.workspaceEdit`)时的回调。
+  LspApplyEditHandler? onApplyEdit;
+
+  /// 当前已同步给语言服务器的文档版本号(未打开返回 null)。
+  int? documentVersion(String relPath) {
+    final direct = _docs[relPath];
+    if (direct != null) return direct.version;
+    final target = _absPath(relPath);
+    for (final e in _docs.entries) {
+      if (_absPath(e.key) == target) return e.value.version;
+    }
+    return null;
+  }
+
+  /// 把服务端回传的文件 URI 转成工作区相对路径;工作区外返回 null。
+  String? relPathFromUri(String uri) => _relFromUri(uri);
+
+  /// 指定文件的语言服务器是否已经初始化就绪。
+  bool hasReadyServerFor(String relPath) {
+    if (_disposed || disabled) return false;
+    final lang = languageIdFor(relPath);
+    if (lang == null) return false;
+    final group = lspServerGroupFor(lang);
+    if (group == null) return false;
+    final s = _servers[group];
+    return s != null && !s.fallback;
+  }
 
   final Map<String, List<String>> _overrides;
   final Map<String, _Server> _servers = {};
@@ -502,10 +567,15 @@ class LspService {
       } else if (doc.text != text) {
         await didChange(relPath, text);
       }
-      final result = await _request(server, 'textDocument/definition', {
-        'textDocument': {'uri': _uriFor(relPath)},
-        'position': {'line': line, 'character': col},
-      });
+      final result = await _request(
+        server,
+        'textDocument/definition',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'position': {'line': line, 'character': col},
+        },
+        timeout: definitionTimeout,
+      );
       if (temp != null && temp.temporary && identical(_docs[relPath], temp)) {
         _docs.remove(relPath);
         server.ready?.notify('textDocument/didClose', {
@@ -553,6 +623,54 @@ class LspService {
       } catch (_) {}
     }
     return out;
+  }
+
+  /// 执行 LSP 命令(`workspace/executeCommand`)。
+  /// jdtls 的 `java.apply.workspaceEdit` 参数就是一个 WorkspaceEdit,按 VS Code 做法直接在客户端落地。
+  Future<LspApplyEditResult?> executeCommand(
+    String command,
+    List<Object?>? arguments, {
+    String? relPath,
+    String? languageGroup,
+  }) async {
+    if (_disposed) return null;
+    if (command == 'java.apply.workspaceEdit') {
+      final raw = arguments != null && arguments.isNotEmpty ? arguments.first : null;
+      if (raw is Map) {
+        final handler = onApplyEdit;
+        if (handler == null) {
+          return LspApplyEditResult.failed(tr('未连接工作区编辑处理器', 'No workspace edit handler attached'));
+        }
+        return handler(Map<String, dynamic>.from(raw));
+      }
+      return const LspApplyEditResult.ok();
+    }
+
+    _Server? server;
+    if (relPath != null) {
+      final lang = languageIdFor(relPath);
+      if (lang != null) server = _serverFor(lang);
+    }
+    if (server == null && languageGroup != null) {
+      server = _servers[languageGroup];
+    }
+    server ??= _servers.values.where((s) => s.ready != null).firstOrNull;
+    if (server == null || server.fallback) return null;
+
+    final rpc = await _requestWithError(
+      server,
+      'workspace/executeCommand',
+      {
+        'command': command,
+        if (arguments != null) 'arguments': arguments,
+      },
+      timeout: executeCommandTimeout,
+    );
+    if (rpc.isMethodNotFound || rpc.timedOut) return null;
+    if (rpc.hasError) {
+      return LspApplyEditResult.failed(rpc.errorMessage ?? tr('执行命令失败', 'Command execution failed'));
+    }
+    return const LspApplyEditResult.ok();
   }
 
   // =========================================================================
@@ -792,7 +910,10 @@ class LspService {
       return;
     }
 
-    server.syncKind = _syncKindOf(result['capabilities']);
+    server.capabilities = result['capabilities'] is Map
+        ? Map<String, Object?>.from(result['capabilities'] as Map)
+        : const {};
+    server.syncKind = _syncKindOf(server.capabilities);
     proc.notify('initialized', <String, Object?>{});
     proc.initialized = true;
     server.state = _State.running;
@@ -862,15 +983,16 @@ class LspService {
     }
   }
 
-  Future<Object?> _request(_Server server, String method, Object? params) {
-    if (server.fallback || _disposed || server.closed) return Future.value(null);
-    final c = Completer<Object?>();
+  Future<LspRpcResult> _requestWithError(_Server server, String method, Object? params, {Duration? timeout}) {
+    if (server.fallback || _disposed || server.closed) return Future.value(const LspRpcResult());
+    final eff = timeout ?? server.requestTimeout ?? requestTimeout;
+    final c = Completer<LspRpcResult>();
     void op(_Proc? proc) {
       if (proc == null) {
-        if (!c.isCompleted) c.complete(null);
+        if (!c.isCompleted) c.complete(const LspRpcResult());
         return;
       }
-      proc.request(method, params, server.requestTimeout ?? requestTimeout).then((r) {
+      proc.requestRaw(method, params, eff).then((r) {
         if (!c.isCompleted) c.complete(r);
       });
     }
@@ -882,7 +1004,12 @@ class LspService {
       server.queue.add(op);
       if (server.suspended) _wake(server);
     }
-    return c.future.timeout(server.requestTimeout ?? requestTimeout, onTimeout: () => null);
+    return c.future.timeout(eff, onTimeout: () => const LspRpcResult(timedOut: true));
+  }
+
+  Future<Object?> _request(_Server server, String method, Object? params, {Duration? timeout}) async {
+    final r = await _requestWithError(server, method, params, timeout: timeout);
+    return r.hasError ? null : r.result;
   }
 
   void _sendDidOpen(_Proc proc, String relPath, _Doc doc) {
@@ -912,6 +1039,12 @@ class LspService {
         'workspace': {
           'workspaceFolders': true,
           'configuration': true,
+          'applyEdit': true,
+          'workspaceEdit': {
+            'documentChanges': true,
+            'resourceOperations': ['create', 'rename', 'delete'],
+          },
+          'executeCommand': {'dynamicRegistration': false},
         },
         'window': {'workDoneProgress': false},
         'textDocument': {
@@ -926,6 +1059,43 @@ class LspService {
             'hierarchicalDocumentSymbolSupport': true,
             'symbolKind': {'valueSet': List<int>.generate(26, (i) => i + 1)},
           },
+          'hover': {
+            'dynamicRegistration': false,
+            'contentFormat': ['markdown', 'plaintext'],
+          },
+          'definition': {
+            'dynamicRegistration': false,
+            'linkSupport': true,
+          },
+          'codeAction': {
+            'dynamicRegistration': false,
+            'codeActionLiteralSupport': {
+              'codeActionKind': {
+                'valueSet': [
+                  '',
+                  'quickfix',
+                  'refactor',
+                  'refactor.extract',
+                  'refactor.inline',
+                  'refactor.rewrite',
+                  'source',
+                  'source.organizeImports',
+                  'source.fixAll',
+                ],
+              },
+            },
+            'dataSupport': true,
+            'resolveSupport': {
+              'properties': ['edit'],
+            },
+          },
+          'rename': {
+            'dynamicRegistration': false,
+            'prepareSupport': true,
+          },
+          'formatting': {'dynamicRegistration': false},
+          'rangeFormatting': {'dynamicRegistration': false},
+          'references': {'dynamicRegistration': false},
         },
       },
     };
@@ -954,7 +1124,16 @@ class LspService {
       }
       if (id is num) {
         final c = proc.pending.remove(id.toInt());
-        if (c != null && !c.isCompleted) c.complete(msg.containsKey('error') ? null : msg['result']);
+        if (c != null && !c.isCompleted) {
+          if (msg.containsKey('error')) {
+            final err = msg['error'];
+            final code = err is Map && err['code'] is num ? (err['code'] as num).toInt() : -32603;
+            final message = err is Map && err['message'] is String ? err['message'] as String : null;
+            c.complete(LspRpcResult(errorCode: code, errorMessage: message));
+          } else {
+            c.complete(LspRpcResult(result: msg['result']));
+          }
+        }
       }
     } catch (_) {}
   }
@@ -975,7 +1154,8 @@ class LspService {
       case 'workspace/workspaceFolders':
         result = [for (final c in server.clients) c._folder()];
       case 'workspace/applyEdit':
-        result = {'applied': false};
+        _handleApplyEditRequest(server, proc, id, params);
+        return;
       default:
         proc.send({
           'id': id,
@@ -984,6 +1164,53 @@ class LspService {
         return;
     }
     proc.send({'id': id, 'result': result});
+  }
+
+  /// 异步处理服务端发来的 `workspace/applyEdit`:找到拥有目标文件的项目(多项目共用时),
+  /// 调用其 [onApplyEdit] 落地,再把 `{applied, failureReason}` 回给服务端。
+  void _handleApplyEditRequest(_Server server, _Proc proc, Object id, Object? params) {
+    final map = params is Map ? params : null;
+    final rawEdit = map?['edit'];
+    final label = map?['label'] is String ? map!['label'] as String : null;
+    if (rawEdit is! Map) {
+      proc.send({
+        'id': id,
+        'result': {'applied': false, 'failureReason': 'Missing edit'},
+      });
+      return;
+    }
+    final editMap = Map<String, dynamic>.from(rawEdit);
+    final parsed = LspWorkspaceEdit.fromJson(editMap);
+    final uris = parsed.uris;
+    LspService? target;
+    final clients = List.of(server.clients);
+    if (uris.isNotEmpty) {
+      for (final c in clients) {
+        if (c.onApplyEdit != null && uris.any((u) => c._relFromUri(u) != null)) {
+          target = c;
+          break;
+        }
+      }
+    }
+    target ??= clients.where((c) => c.onApplyEdit != null).firstOrNull;
+    final handler = target?.onApplyEdit;
+    if (handler == null) {
+      proc.send({
+        'id': id,
+        'result': {'applied': false, 'failureReason': 'No workspace edit handler'},
+      });
+      return;
+    }
+    handler(editMap, label: label).then((res) {
+      if (!proc.exited) proc.send({'id': id, 'result': res.toJson()});
+    }).catchError((Object e) {
+      if (!proc.exited) {
+        proc.send({
+          'id': id,
+          'result': {'applied': false, 'failureReason': '$e'},
+        });
+      }
+    });
   }
 
   void _onPublishDiagnostics(Object? params) {

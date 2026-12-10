@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/lsp/lsp_common.dart' show LspPosition, LspTextEdit, validateAndSortTextEdits;
 import 'folding.dart';
 
 /// Represents a line and column coordinate in the editor (0-indexed).
@@ -345,14 +346,8 @@ class CodeEditorController extends ChangeNotifier {
     return b.toString();
   }
 
-  /// 所有文本修改的唯一入口:把 [start]..[end] 换成 [insertion],只动受影响的行。
-  /// [selectionAfter] 为 null 时把光标收拢到原光标位置(按新文本夹紧)。
-  /// [record] 为 false 时不进撤销历史(撤销 / 重做本身)。
-  void _edit(EditorPosition start, EditorPosition end, String insertion, {EditorSelection? selectionAfter, bool record = true}) {
-    final removed = _rangeText(start, end);
-    if (removed.isEmpty && insertion.isEmpty) return;
-    final offset = record ? _offsetOf(start) : 0;
-
+  /// 底层文本替换:只修改缓冲区、书签、折叠、列宽并广播增量变化,不触碰撤销历史与通知。
+  void _mutateRange(EditorPosition start, EditorPosition end, String insertion, String removed) {
     final pieces = insertion.split('\n');
     final prefix = _lines[start.line].substring(0, start.col);
     final suffix = _lines[end.line].substring(end.col);
@@ -374,6 +369,18 @@ class CodeEditorController extends ChangeNotifier {
     _textCache = null;
     _linesSnapshot = null;
     _version++;
+    _emitChange(EditorTextChange(start, end, insertion));
+  }
+
+  /// 所有文本修改的唯一入口:把 [start]..[end] 换成 [insertion],只动受影响的行。
+  /// [selectionAfter] 为 null 时把光标收拢到原光标位置(按新文本夹紧)。
+  /// [record] 为 false 时不进撤销历史(撤销 / 重做本身)。
+  void _edit(EditorPosition start, EditorPosition end, String insertion, {EditorSelection? selectionAfter, bool record = true}) {
+    final removed = _rangeText(start, end);
+    if (removed.isEmpty && insertion.isEmpty) return;
+    final offset = record ? _offsetOf(start) : 0;
+
+    _mutateRange(start, end, insertion, removed);
 
     _selection = selectionAfter ?? EditorSelection.collapsed(_clampPosition(_selection.head));
     _preferredCol = _selection.head.col;
@@ -398,17 +405,78 @@ class CodeEditorController extends ChangeNotifier {
       _breakGroup = false;
     }
     _syncHistoryState();
-    _emitChange(EditorTextChange(start, end, insertion));
     _emitTextChanged();
     onCursorChanged?.call(_selection.head);
     _resetBlink();
     notifyListeners();
   }
 
+  EditorPosition _clampLspPosition(LspPosition pos) {
+    if (pos.line < 0) return EditorPosition.zero;
+    if (pos.line >= _lines.length) return EditorPosition(_lines.length - 1, _lines.last.length);
+    return EditorPosition(pos.line, pos.character.clamp(0, _lines[pos.line].length));
+  }
+
+  /// 批量应用一组 LSP [edits](按起点倒序),**整批算一步撤销**(⌘Z 一次还原全部)。
+  /// 遇到非法或重叠范围会先抛出 [FormatException],不会修改缓冲区。返回是否有实际文本变化。
+  bool applyBatchEdits(List<LspTextEdit> edits) {
+    if (edits.isEmpty) return false;
+    final sorted = validateAndSortTextEdits(edits);
+    final selectionBefore = _historySelection;
+    var cursorOff = _offsetOf(_selection.head);
+    final ops = <_AtomicOp>[];
+
+    for (var i = sorted.length - 1; i >= 0; i--) {
+      final e = sorted[i];
+      final start = _clampLspPosition(e.range.start);
+      final end = _clampLspPosition(e.range.end);
+      final insertion = e.newText.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+      final removed = _rangeText(start, end);
+      if (removed.isEmpty && insertion.isEmpty) continue;
+      final startOff = _offsetOf(start);
+      final endOff = _offsetOf(end);
+      if (cursorOff >= endOff) {
+        cursorOff += insertion.length - (endOff - startOff);
+      } else if (cursorOff > startOff) {
+        cursorOff = startOff + insertion.length;
+      }
+      _mutateRange(start, end, insertion, removed);
+      ops.add(_AtomicOp(startOff, removed, insertion));
+    }
+
+    if (ops.isEmpty) return false;
+    _selection = EditorSelection.collapsed(_clampPosition(_positionOf(cursorOff)));
+    _preferredCol = _selection.head.col;
+    folds.reveal(_selection.head.line);
+
+    _undoStack.add(_TextEdit(
+      id: _nextEditId++,
+      offset: ops.last.offset,
+      removed: '',
+      inserted: '',
+      batch: ops,
+      selectionBefore: selectionBefore,
+      selectionAfter: _selection,
+      time: DateTime.now(),
+    ));
+    if (_undoStack.length > _maxHistory) _undoStack.removeAt(0);
+    _redoStack.clear();
+    _historySelection = _selection;
+    _breakGroup = true;
+
+    _syncHistoryState();
+    _emitTextChanged();
+    onCursorChanged?.call(_selection.head);
+    _resetBlink();
+    notifyListeners();
+    return true;
+  }
+
   /// 连续输入、连续退格、连续 Delete 合并成一步撤销。
   bool _mergeIntoTop(_TextEdit e) {
     if (_breakGroup || _undoStack.isEmpty || _redoStack.isNotEmpty) return false;
     final top = _undoStack.last;
+    if (top.batch != null || e.batch != null) return false;
     if (e.time.difference(top.time) > _groupWindow) return false;
     _TextEdit? merged;
     final typing = top.removed.isEmpty && e.removed.isEmpty;
@@ -435,7 +503,12 @@ class CodeEditorController extends ChangeNotifier {
     if (_undoStack.isEmpty) return false;
     final e = _undoStack.removeLast();
     _redoStack.add(e);
-    _applyHistory(e.offset, e.inserted.length, e.removed, e.selectionBefore);
+    final batch = e.batch;
+    if (batch != null) {
+      _applyHistoryBatch(batch, undo: true, selection: e.selectionBefore);
+    } else {
+      _applyHistory(e.offset, e.inserted.length, e.removed, e.selectionBefore);
+    }
     return true;
   }
 
@@ -443,8 +516,45 @@ class CodeEditorController extends ChangeNotifier {
     if (_redoStack.isEmpty) return false;
     final e = _redoStack.removeLast();
     _undoStack.add(e);
-    _applyHistory(e.offset, e.removed.length, e.inserted, e.selectionAfter);
+    final batch = e.batch;
+    if (batch != null) {
+      _applyHistoryBatch(batch, undo: false, selection: e.selectionAfter);
+    } else {
+      _applyHistory(e.offset, e.removed.length, e.inserted, e.selectionAfter);
+    }
     return true;
+  }
+
+  void _applyHistoryBatch(List<_AtomicOp> batch, {required bool undo, required EditorSelection selection}) {
+    _breakGroup = true;
+    _applyingHistory = true;
+    try {
+      if (undo) {
+        for (var i = batch.length - 1; i >= 0; i--) {
+          final op = batch[i];
+          final start = _positionOf(op.offset);
+          final end = _positionOf(op.offset + op.inserted.length);
+          _mutateRange(start, end, op.removed, op.inserted);
+        }
+      } else {
+        for (final op in batch) {
+          final start = _positionOf(op.offset);
+          final end = _positionOf(op.offset + op.removed.length);
+          _mutateRange(start, end, op.inserted, op.removed);
+        }
+      }
+      _selection = EditorSelection(anchor: _clampPosition(selection.anchor), head: _clampPosition(selection.head));
+      _preferredCol = _selection.head.col;
+      _historySelection = _selection;
+      folds.reveal(_selection.head.line);
+    } finally {
+      _applyingHistory = false;
+    }
+    _syncHistoryState();
+    _emitTextChanged();
+    onCursorChanged?.call(_selection.head);
+    _resetBlink();
+    notifyListeners();
   }
 
   /// 在 [offset] 处把 [length] 个字符换成 [text](不进历史),光标放到 [selection]。
@@ -1184,13 +1294,23 @@ class CodeEditorController extends ChangeNotifier {
   }
 }
 
-/// 一步可撤销的编辑:在 [offset] 处把 [removed] 换成了 [inserted](UTF-16 下标)。
+class _AtomicOp {
+  const _AtomicOp(this.offset, this.removed, this.inserted);
+
+  final int offset;
+  final String removed;
+  final String inserted;
+}
+
+/// 一步可撤销的编辑:在 [offset] 处把 [removed] 换成了 [inserted](UTF-16 下标);
+/// [batch] 非空时是一组按顺序应用的原子替换(整批一步撤销 / 重做)。
 class _TextEdit {
   const _TextEdit({
     required this.id,
     required this.offset,
     required this.removed,
     required this.inserted,
+    this.batch,
     required this.selectionBefore,
     required this.selectionAfter,
     required this.time,
@@ -1201,6 +1321,7 @@ class _TextEdit {
   final int offset;
   final String removed;
   final String inserted;
+  final List<_AtomicOp>? batch;
   final EditorSelection selectionBefore;
   final EditorSelection selectionAfter;
   final DateTime time;
@@ -1211,6 +1332,7 @@ class _TextEdit {
         offset: offset ?? this.offset,
         removed: removed ?? this.removed,
         inserted: inserted ?? this.inserted,
+        batch: batch,
         selectionBefore: selectionBefore,
         selectionAfter: selectionAfter ?? this.selectionAfter,
         time: time ?? this.time,
