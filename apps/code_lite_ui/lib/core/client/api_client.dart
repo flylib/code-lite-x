@@ -214,6 +214,20 @@ class ApiClient {
   Future<LspRenameResult> lspRename(String path, String text, int line, int col, String newName) =>
       _lsp.rename(path, text, line, col, newName);
 
+  /// 整篇格式化(`textDocument/formatting`)。
+  Future<List<LspTextEdit>?> lspFormatting(String path, String text, {int tabSize = 4, bool insertSpaces = true}) =>
+      _lsp.formatting(path, text, tabSize: tabSize, insertSpaces: insertSpaces);
+
+  /// 选区格式化(`textDocument/rangeFormatting`)。
+  Future<List<LspTextEdit>?> lspRangeFormatting(
+    String path,
+    String text,
+    LspRange range, {
+    int tabSize = 4,
+    bool insertSpaces = true,
+  }) =>
+      _lsp.rangeFormatting(path, text, range, tabSize: tabSize, insertSpaces: insertSpaces);
+
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
 

@@ -820,6 +820,92 @@ class LspService {
     }
   }
 
+  /// textDocument/formatting:整篇格式化。服务端未就绪 / -32601 / 超时返回 null。
+  Future<List<LspTextEdit>?> formatting(
+    String relPath,
+    String text, {
+    int tabSize = 4,
+    bool insertSpaces = true,
+  }) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final rpc = await _requestWithError(
+        server,
+        'textDocument/formatting',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'options': {'tabSize': tabSize, 'insertSpaces': insertSpaces},
+        },
+        timeout: formattingTimeout,
+      );
+      if (rpc.hasError || rpc.timedOut) return null;
+      if (rpc.result == null) return const [];
+      if (rpc.result is! List) return null;
+      return [
+        for (final item in rpc.result as List)
+          if (item is Map) LspTextEdit.fromJson(item),
+      ];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// textDocument/rangeFormatting:选区格式化。服务端未就绪 / -32601 / 超时返回 null。
+  Future<List<LspTextEdit>?> rangeFormatting(
+    String relPath,
+    String text,
+    LspRange range, {
+    int tabSize = 4,
+    bool insertSpaces = true,
+  }) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final rpc = await _requestWithError(
+        server,
+        'textDocument/rangeFormatting',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'range': range.toJson(),
+          'options': {'tabSize': tabSize, 'insertSpaces': insertSpaces},
+        },
+        timeout: formattingTimeout,
+      );
+      if (rpc.hasError || rpc.timedOut) return null;
+      if (rpc.result == null) return const [];
+      if (rpc.result is! List) return null;
+      return [
+        for (final item in rpc.result as List)
+          if (item is Map) LspTextEdit.fromJson(item),
+      ];
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// workspace/symbol:问所有在跑的语言服务器,只留工作区里的结果。没有服务端时返回空。
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async {
     if (_disposed || query.trim().isEmpty) return const [];

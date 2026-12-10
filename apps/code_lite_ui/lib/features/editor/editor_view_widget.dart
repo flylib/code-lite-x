@@ -114,6 +114,9 @@ class EditorViewWidget extends StatefulWidget {
   /// 重命名符号(⇧F6,只在编辑器有焦点时触发;文件树有焦点时仍是改文件名)。
   final Future<void> Function(String path, CodeEditorController controller)? onRenameSymbol;
 
+  /// 重新格式化代码(⌥⌘L / Ctrl+Alt+L,有选区格式化选区,否则整篇格式化)。
+  final Future<void> Function(String path, CodeEditorController controller)? onReformatCode;
+
   /// 鼠标悬停触发文档的停顿时间(默认 500ms,测试里可调短)。
   final Duration hoverDelay;
 
@@ -155,6 +158,7 @@ class EditorViewWidget extends StatefulWidget {
     this.onCheckDeclaration,
     this.onShowCodeActions,
     this.onRenameSymbol,
+    this.onReformatCode,
     this.hoverDelay = const Duration(milliseconds: 500),
     this.cmdHoverDelay = const Duration(milliseconds: 150),
     this.onBeforeJump,
@@ -1156,6 +1160,14 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
       _dismissHoverPopup();
       final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
       if (path != null) widget.onRenameSymbol!(path, controller);
+      return KeyEventResult.handled;
+    }
+
+    // 重新格式化代码(默认 ⌥⌘L / Ctrl+Alt+L,IntelliJ 的 ReformatCode)
+    if (widget.onReformatCode != null && _isShortcut(KeymapIds.reformatCode, event)) {
+      _dismissHoverPopup();
+      final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
+      if (path != null) widget.onReformatCode!(path, controller);
       return KeyEventResult.handled;
     }
 

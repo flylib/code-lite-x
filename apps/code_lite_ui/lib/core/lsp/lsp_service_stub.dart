@@ -139,6 +139,18 @@ class LspService {
   Future<LspRenameResult> rename(String relPath, String text, int line, int col, String newName) async =>
       const LspRenameResult(unsupported: true);
 
+  Future<List<LspTextEdit>?> formatting(String relPath, String text, {int tabSize = 4, bool insertSpaces = true}) async =>
+      null;
+
+  Future<List<LspTextEdit>?> rangeFormatting(
+    String relPath,
+    String text,
+    LspRange range, {
+    int tabSize = 4,
+    bool insertSpaces = true,
+  }) async =>
+      null;
+
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async => const [];
 
   Future<LspApplyEditResult?> executeCommand(

@@ -918,6 +918,13 @@ class _EditorRegion extends StatelessWidget {
             path: path,
             controller: controller,
           ),
+          onReformatCode: (path, controller) => reformatCodeInEditor(
+            context,
+            client: client,
+            sessions: sessions,
+            path: path,
+            controller: controller,
+          ),
           onBeforeJump: sessions.recordJump,
           specialTabBuilder: (id) => _specialTab(context, id, workspace, sessions),
           specialTabTitle: _specialTitle,
@@ -1653,6 +1660,51 @@ Future<void> renameSymbolInEditor(
   final n = appliedResult!.editedCount;
   final m = appliedResult!.editedFiles;
   showNotice(context, tr('已重命名 $n 处，涉及 $m 个文件', 'Renamed $n occurrences in $m files'));
+}
+
+/// ⌥⌘L / Ctrl+Alt+L 重新格式化代码(IntelliJ 的 ReformatCode):
+/// 有选区走 `rangeFormatting`,否则走 `formatting`;返回的 TextEdit 整批一步撤销;
+/// 等待期间文档版本变了则整体丢弃并提示;无语言服务器时提示且不动文本。
+Future<void> reformatCodeInEditor(
+  BuildContext context, {
+  required ApiClient client,
+  required EditorSessionManager sessions,
+  required String path,
+  required CodeEditorController controller,
+  int tabSize = 4,
+  bool insertSpaces = true,
+}) async {
+  if (!client.hasReadyLspServerFor(path)) {
+    showNotice(context, tr('格式化代码需要语言服务器', 'Reformatting code requires a language server'));
+    return;
+  }
+  final startVersion = controller.version;
+  await sessions.flushLspSync(path);
+  if (!context.mounted || controller.isDisposed) return;
+
+  final List<LspTextEdit>? edits;
+  if (controller.hasSelection) {
+    final sel = controller.selection;
+    final range = LspRange(LspPosition(sel.start.line, sel.start.col), LspPosition(sel.end.line, sel.end.col));
+    edits = await client.lspRangeFormatting(path, controller.text, range, tabSize: tabSize, insertSpaces: insertSpaces);
+  } else {
+    edits = await client.lspFormatting(path, controller.text, tabSize: tabSize, insertSpaces: insertSpaces);
+  }
+  if (!context.mounted || controller.isDisposed) return;
+  if (controller.version != startVersion) {
+    showNotice(context, tr('文档已变更，已取消格式化', 'Document changed; formatting cancelled'));
+    return;
+  }
+  if (edits == null) {
+    showNotice(context, tr('当前语言服务器不支持格式化', 'Current language server does not support formatting'));
+    return;
+  }
+  if (edits.isEmpty) return;
+  try {
+    controller.applyBatchEdits(edits);
+  } on FormatException {
+    showNotice(context, tr('格式化返回的编辑范围无效', 'Formatter returned invalid edit ranges'));
+  }
 }
 
 /// ⌘+悬停预探测:[path] 第 [line]:[col] 上的标识符是否可以跳到声明。

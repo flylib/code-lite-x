@@ -112,6 +112,8 @@ void handle(Map msg) {
             'hoverProvider': true,
             'codeActionProvider': {'resolveProvider': true},
             'renameProvider': {'prepareProvider': true},
+            'documentFormattingProvider': true,
+            'documentRangeFormattingProvider': true,
             'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
@@ -250,6 +252,28 @@ void handle(Map msg) {
             {'kind': 'rename', 'oldUri': uri, 'newUri': newUri},
           ],
         },
+      });
+    case 'textDocument/formatting':
+      final opts = params['options'] as Map?;
+      final tabSize = (opts?['tabSize'] as num?)?.toInt() ?? 4;
+      if (tabSize == 99) {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else {
+        send({
+          'id': id,
+          'result': [
+            {'range': rng(0, 0, 0, 8), 'newText': 'fn main() {'},
+            {'range': rng(1, 0, 1, 1), 'newText': '${' ' * tabSize}return;'},
+          ],
+        });
+      }
+    case 'textDocument/rangeFormatting':
+      final range = params['range'] as Map;
+      send({
+        'id': id,
+        'result': [
+          {'range': range, 'newText': 'formatted_range'},
+        ],
       });
     case 'workspace/executeCommand':
       final cmd = params['command'] as String? ?? '';
@@ -1621,6 +1645,42 @@ int main(int argc, char **argv) {
         expect(renamed.edit, isNotNull);
         final parsed = LspWorkspaceEdit.fromJson(renamed.edit!);
         expect(parsed.operations.whereType<LspRenameFile>().length, 1);
+      } finally {
+        await lsp.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('textDocument/formatting 与 rangeFormatting（含 -32601 降级）', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_format_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        await lsp.didOpen('lib.rs', 'fn main{\n;\n}');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        final edits = await lsp.formatting('lib.rs', 'fn main{\n;\n}', tabSize: 2);
+        expect(edits, isNotNull);
+        expect(edits!.length, 2);
+        expect(applyTextEdits('fn main{\n;\n}', edits), 'fn main() {\n  return;\n}');
+
+        final rangeEdits = await lsp.rangeFormatting(
+          'lib.rs',
+          'fn main{\n;\n}',
+          const LspRange(LspPosition(1, 0), LspPosition(1, 1)),
+        );
+        expect(rangeEdits, isNotNull);
+        expect(applyTextEdits('fn main{\n;\n}', rangeEdits!), 'fn main{\nformatted_range\n}');
+
+        // -32601 平滑降级返回 null
+        expect(await lsp.formatting('lib.rs', 'fn main{\n;\n}', tabSize: 99), isNull);
       } finally {
         await lsp.dispose();
         await root.delete(recursive: true);
