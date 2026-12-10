@@ -19,6 +19,8 @@ export 'lsp_common.dart'
         LspRenameFile,
         LspDeleteFile,
         LspWorkspaceEdit,
+        LspHover,
+        parseLspHover,
         validateAndSortTextEdits,
         applyTextEdits;
 export 'lsp_service_stub.dart' if (dart.library.io) 'lsp_service.dart';

@@ -886,6 +886,12 @@ class _EditorRegion extends StatelessWidget {
           onShowInHistory: (hash, path) => _showInHistory(context, hash, path),
           onCopyReference: (path, controller) => copyReferenceToClipboard(context, client, workspace, sessions, path, controller),
           onGotoDeclaration: (path, controller) => gotoDeclaration(context, client, workspace, sessions, path, controller),
+          onHover: (path, controller, line, col) async {
+            await sessions.flushLspSync(path);
+            return client.lspHover(path, controller.text, line, col);
+          },
+          onCheckDeclaration: (path, controller, line, col) =>
+              canJumpToDeclaration(client, workspace, sessions, path, controller.text, line, col),
           onBeforeJump: sessions.recordJump,
           specialTabBuilder: (id) => _specialTab(context, id, workspace, sessions),
           specialTabTitle: _specialTitle,
@@ -1399,22 +1405,21 @@ Future<void> copyReferenceToClipboard(
   if (context.mounted) showNotice(context, tr('已复制引用: $ref', 'Reference copied: $ref'));
 }
 
-/// 转到声明(IntelliJ 的 ⌘B / ⌘+单击):先问语言服务器,没有就按大纲、当前文件里的声明、同名源文件找
-/// (见 [findDeclaration])。跳走前记下位置,⌘[ 回来。找不到在右下角说一声。
-Future<void> gotoDeclaration(
-  BuildContext context,
+/// 解析 [path] 第 [line]:[col] 上的标识符对应的声明位置(LSP 优先,降级到大纲 / 当前文件 / 同名源文件)。
+Future<(DeclarationTarget?, ({String name, int start, int end})?)> _resolveDeclaration(
   ApiClient client,
   WorkspaceStore workspace,
   EditorSessionManager sessions,
   String path,
-  CodeEditorController controller,
+  String text,
+  int line,
+  int col,
 ) async {
   final root = workspace.rootPath;
-  if (root == null) return;
-  final text = controller.text;
-  final pos = controller.cursorPosition;
-  final id = identifierAt(text, pos.line, pos.col);
-  if (id == null) return;
+  if (root == null) return (null, null);
+  final id = identifierAt(text, line, col);
+  if (id == null) return (null, null);
+
   String? tabFor(String p) {
     final abs = absoluteFilePath(root, p);
     for (final t in sessions.openPaths) {
@@ -1427,9 +1432,9 @@ Future<void> gotoDeclaration(
   final target = await findDeclaration(
     path: path,
     text: text,
-    line: pos.line,
-    col: pos.col,
-    definition: () => client.lspDefinition(path, text, pos.line, pos.col).timeout(const Duration(seconds: 3), onTimeout: () => null),
+    line: line,
+    col: col,
+    definition: () => client.lspDefinition(path, text, line, col).timeout(const Duration(seconds: 3), onTimeout: () => null),
     outline: () => client.documentSymbols(path, text),
     filesNamed: (name) {
       final r = client.fileIndexQuery(name, limit: 100);
@@ -1447,6 +1452,47 @@ Future<void> gotoDeclaration(
       return r['status'] == 'ok' ? r['content'] as String? : null;
     },
   );
+  return (target, id);
+}
+
+/// ⌘+悬停预探测:[path] 第 [line]:[col] 上的标识符是否可以跳到声明。
+Future<bool> canJumpToDeclaration(
+  ApiClient client,
+  WorkspaceStore workspace,
+  EditorSessionManager sessions,
+  String path,
+  String text,
+  int line,
+  int col,
+) async {
+  final root = workspace.rootPath;
+  if (root == null) return false;
+  await sessions.flushLspSync(path);
+  final (target, id) = await _resolveDeclaration(client, workspace, sessions, path, text, line, col);
+  if (target == null || id == null) return false;
+  final same = absoluteFilePath(root, target.path) == absoluteFilePath(root, path);
+  if (same && target.line == line && target.col <= id.end && id.start <= target.col + id.name.length) {
+    return false;
+  }
+  return true;
+}
+
+/// 转到声明(IntelliJ 的 ⌘B / ⌘+单击):先问语言服务器,没有就按大纲、当前文件里的声明、同名源文件找
+/// (见 [findDeclaration])。跳走前记下位置,⌘[ 回来。找不到在右下角说一声。
+Future<void> gotoDeclaration(
+  BuildContext context,
+  ApiClient client,
+  WorkspaceStore workspace,
+  EditorSessionManager sessions,
+  String path,
+  CodeEditorController controller,
+) async {
+  final root = workspace.rootPath;
+  if (root == null) return;
+  final text = controller.text;
+  final pos = controller.cursorPosition;
+  final (target, id) = await _resolveDeclaration(client, workspace, sessions, path, text, pos.line, pos.col);
+  if (id == null) return;
   if (!context.mounted) return;
   if (target == null) {
     showNotice(context, tr('找不到声明: ${id.name}', 'Cannot find declaration: ${id.name}'));
@@ -1457,6 +1503,14 @@ Future<void> gotoDeclaration(
     showNotice(context, tr('已经在声明处: ${id.name}', 'Already at the declaration: ${id.name}'));
     return;
   }
+  String? tabFor(String p) {
+    final abs = absoluteFilePath(root, p);
+    for (final t in sessions.openPaths) {
+      if (!sessions.isSpecialTab(t) && absoluteFilePath(root, t) == abs) return t;
+    }
+    return null;
+  }
+
   sessions.recordJump();
   final open = same ? path : (tabFor(target.path) ?? absoluteFilePath(root, target.path));
   await openFileAt(workspace, sessions, open, target.line, target.col);

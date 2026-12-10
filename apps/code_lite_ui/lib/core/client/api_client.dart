@@ -190,6 +190,9 @@ class ApiClient {
   /// 跳到定义(语言服务器);[line] / [col] 从 0 起。没有服务端、定义在工作区外时为 null。
   Future<LspLocation?> lspDefinition(String path, String text, int line, int col) => _lsp.definition(path, text, line, col);
 
+  /// 悬停文档(`textDocument/hover`);[line] / [col] 从 0 起。服务端未就绪或无文档返回 null。
+  Future<LspHover?> lspHover(String path, String text, int line, int col) => _lsp.hover(path, text, line, col);
+
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
 

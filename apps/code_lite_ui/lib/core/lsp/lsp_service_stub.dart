@@ -25,6 +25,8 @@ export 'lsp_common.dart'
         LspRenameFile,
         LspDeleteFile,
         LspWorkspaceEdit,
+        LspHover,
+        parseLspHover,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -113,6 +115,8 @@ class LspService {
   }
 
   Future<LspLocation?> definition(String relPath, String text, int line, int col) async => null;
+
+  Future<LspHover?> hover(String relPath, String text, int line, int col) async => null;
 
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async => const [];
 

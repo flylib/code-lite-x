@@ -53,6 +53,7 @@ void main() {
         KeymapIds.switcher: '⌃⇥',
         KeymapIds.searchEverywhere: null,
         KeymapIds.gotoDeclaration: '⌘B',
+        KeymapIds.quickJavaDoc: 'F1',
         KeymapIds.gotoLine: '⌘L',
         KeymapIds.back: '⌘[',
         KeymapIds.forward: '⌘]',
@@ -71,6 +72,7 @@ void main() {
         KeymapIds.problems: '⌘6',
       });
       expect(KeymapStore(mac: false).labelOf(KeymapIds.rename), 'Shift+F6');
+      expect(KeymapStore(mac: false).labelOf(KeymapIds.quickJavaDoc), 'Ctrl+Q');
       expect(keymapActionById(KeymapIds.rename)!.group, '重构');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.find), 'Ctrl+F');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.findNext), 'F3');

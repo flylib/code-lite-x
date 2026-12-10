@@ -109,6 +109,7 @@ void handle(Map msg) {
           'capabilities': {
             'textDocumentSync': args.contains('--incremental') ? {'openClose': true, 'change': 2} : 1,
             'documentSymbolProvider': true,
+            'hoverProvider': true,
             'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
@@ -168,6 +169,21 @@ void handle(Map msg) {
           },
         ],
       });
+    case 'textDocument/hover':
+      final pos = params['position'] as Map;
+      final line = (pos['line'] as num).toInt();
+      final ch = (pos['character'] as num).toInt();
+      if (line == 99) {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else {
+        send({
+          'id': id,
+          'result': {
+            'contents': {'kind': 'markdown', 'value': '```rust\nfn main()\n```\nhover@$line:$ch'},
+            'range': rng(line, ch, line, ch + 4),
+          },
+        });
+      }
     case 'workspace/executeCommand':
       final cmd = params['command'] as String? ?? '';
       final cmdArgs = (params['arguments'] as List?) ?? const [];
@@ -1427,6 +1443,38 @@ int main(int argc, char **argv) {
         sessions.dispose();
         await lsp.dispose();
         await client.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('textDocument/hover 返回 Markdown 文档，-32601 与未就绪服务端返回 null', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_hover_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        // 服务端尚未启动时立即返回 null
+        expect(await lsp.hover('lib.rs', 'fn main() {}', 0, 3), isNull);
+
+        await lsp.didOpen('lib.rs', 'fn main() {}');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        final h = await lsp.hover('lib.rs', 'fn main() {}', 0, 3);
+        expect(h, isNotNull);
+        expect(h!.markdown, contains('fn main()'));
+        expect(h.markdown, contains('hover@0:3'));
+        expect(h.range, const LspRange(LspPosition(0, 3), LspPosition(0, 7)));
+
+        // -32601 平滑降级返回 null
+        expect(await lsp.hover('lib.rs', 'fn main() {}', 99, 0), isNull);
+      } finally {
+        await lsp.dispose();
         await root.delete(recursive: true);
       }
     });

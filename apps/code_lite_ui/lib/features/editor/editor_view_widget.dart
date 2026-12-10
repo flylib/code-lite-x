@@ -13,6 +13,7 @@ import 'blame.dart';
 import 'context_menu_region.dart';
 import 'editor_appearance.dart';
 import '../../core/client/api_client.dart';
+import '../../core/lsp/lsp.dart' show LspHover;
 import '../../core/theme/app_icons.dart';
 import '../../core/theme/intellij_theme.dart';
 import 'code_editor_controller.dart';
@@ -20,6 +21,7 @@ import 'editor_session_manager.dart';
 import 'find_bar.dart';
 import 'folding.dart';
 import 'go_to_line_dialog.dart';
+import 'goto_declaration.dart' show identifierAt;
 import '../../core/keymap/keymap.dart';
 import 'ime_text_input_client.dart';
 import 'lsp_overlay.dart';
@@ -93,6 +95,18 @@ class EditorViewWidget extends StatefulWidget {
   /// 转到声明(⌘B / ⌘+单击):[path] 是这个面板的文件,光标在 [controller] 里。
   final void Function(String path, CodeEditorController controller)? onGotoDeclaration;
 
+  /// 悬停文档(`textDocument/hover` / F1 快速文档):服务端没起来或没有文档返回 null。
+  final Future<LspHover?> Function(String path, CodeEditorController controller, int line, int col)? onHover;
+
+  /// ⌘+悬停预探测:[line]:[col] 上的标识符是否可以跳到声明(用于画下划线与手形光标)。
+  final Future<bool> Function(String path, CodeEditorController controller, int line, int col)? onCheckDeclaration;
+
+  /// 鼠标悬停触发文档的停顿时间(默认 500ms,测试里可调短)。
+  final Duration hoverDelay;
+
+  /// 按住 ⌘ 鼠标滑过时触发可跳探测的防抖时间(默认 150ms)。
+  final Duration cmdHoverDelay;
+
   /// 光标要跳远了(⌘L 转到行):记下现在的位置,⌘[ 能回来。
   final VoidCallback? onBeforeJump;
 
@@ -124,6 +138,10 @@ class EditorViewWidget extends StatefulWidget {
     this.onShowInHistory,
     this.onCopyReference,
     this.onGotoDeclaration,
+    this.onHover,
+    this.onCheckDeclaration,
+    this.hoverDelay = const Duration(milliseconds: 500),
+    this.cmdHoverDelay = const Duration(milliseconds: 150),
     this.onBeforeJump,
     this.specialTabBuilder,
     this.specialTabTitle,
@@ -161,7 +179,7 @@ class EditorViewWidget extends StatefulWidget {
   State<EditorViewWidget> createState() => _EditorViewWidgetState();
 }
 
-class _EditorViewWidgetState extends State<EditorViewWidget> {
+class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBindingObserver {
   late CodeEditorController _controller;
   bool _ownsController = false;
 
@@ -240,9 +258,39 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
   /// 打开了 blame 注释的编辑器(按 controller 区分:分屏两侧各自开关)。
   final Map<CodeEditorController, _BlameSession> _blame = {};
 
+  /// 代码区容器的 key(主/副窗格各一个),用于把行/列坐标转成屏幕坐标放浮层。
+  final GlobalKey _primaryCodeKey = GlobalKey();
+  final GlobalKey _secondaryCodeKey = GlobalKey();
+
+  // ---------------------------------------------------------------------------
+  // 悬停文档(500ms / F1)与 ⌘+悬停下划线(150ms)
+  // ---------------------------------------------------------------------------
+  Timer? _hoverTimer;
+  Timer? _hoverDismissTimer;
+  int _hoverSerial = 0;
+  OverlayEntry? _hoverOverlay;
+  bool _pointerInHoverPopup = false;
+  ({CodeEditorController controller, int version, int line, int start, int end})? _hoverAnchorKey;
+
+  Timer? _cmdHoverTimer;
+  int _cmdHoverSerial = 0;
+  ({CodeEditorController controller, int line, int start, int end})? _cmdHoverLink;
+  ({CodeEditorController controller, int version, int line, int start, int end})? _cmdHoverPending;
+  ({CodeEditorController controller, int version, int line, int start, int end, bool navigable})? _cmdHoverCache;
+  ({
+    CodeEditorController controller,
+    String filePath,
+    Offset localPos,
+    Offset globalPos,
+    DocumentHighlighter highlighter,
+    List<EditorDiagnostic> diagnostics,
+  })? _lastPointer;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_onGlobalKeyEvent);
     _initController();
     _initScrollControllers();
     _measureCharWidth();
@@ -315,8 +363,316 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
   }
 
   void _onControllerText() {
+    _dismissHoverPopup();
+    _clearCmdHover();
     widget.onCodeChanged?.call(_controller.text);
     _imeBridge.syncState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _dismissHoverPopup();
+      _clearCmdHover();
+    }
+  }
+
+  bool _isCmdHoverModPressed() {
+    final keys = HardwareKeyboard.instance;
+    final mod = defaultTargetPlatform == TargetPlatform.macOS ? keys.isMetaPressed : keys.isControlPressed;
+    return mod && !keys.isShiftPressed && !keys.isAltPressed;
+  }
+
+  bool _onGlobalKeyEvent(KeyEvent event) {
+    if (!mounted) return false;
+    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.escape && _hoverOverlay != null) {
+      _dismissHoverPopup();
+      return true;
+    }
+    final isModKey = defaultTargetPlatform == TargetPlatform.macOS
+        ? (event.logicalKey == LogicalKeyboardKey.metaLeft || event.logicalKey == LogicalKeyboardKey.metaRight)
+        : (event.logicalKey == LogicalKeyboardKey.controlLeft || event.logicalKey == LogicalKeyboardKey.controlRight);
+    if (isModKey) {
+      if (event is KeyUpEvent) {
+        _clearCmdHover();
+      } else if (event is KeyDownEvent && _isCmdHoverModPressed()) {
+        final last = _lastPointer;
+        if (last != null && !last.controller.isDisposed) {
+          _dismissHoverPopup();
+          _scheduleCmdHover(last.controller, last.filePath, last.localPos, last.highlighter);
+        }
+      }
+    }
+    return false;
+  }
+
+  void _clearCmdHover() {
+    _cmdHoverTimer?.cancel();
+    _cmdHoverTimer = null;
+    _cmdHoverSerial++;
+    _cmdHoverPending = null;
+    if (_cmdHoverLink != null) {
+      _cmdHoverLink = null;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _dismissHoverPopup() {
+    _hoverTimer?.cancel();
+    _hoverTimer = null;
+    _hoverDismissTimer?.cancel();
+    _hoverDismissTimer = null;
+    _hoverSerial++;
+    _hoverAnchorKey = null;
+    _pointerInHoverPopup = false;
+    _hoverOverlay?.remove();
+    _hoverOverlay = null;
+  }
+
+  void _scheduleHoverDismiss() {
+    _hoverDismissTimer?.cancel();
+    _hoverDismissTimer = Timer(const Duration(milliseconds: 140), () {
+      if (!_pointerInHoverPopup) _dismissHoverPopup();
+    });
+  }
+
+  void _onCodePointerHover(
+    PointerHoverEvent event, {
+    required CodeEditorController controller,
+    required String filePath,
+    required DocumentHighlighter highlighter,
+    required List<EditorDiagnostic> diagnostics,
+  }) {
+    _lastPointer = (
+      controller: controller,
+      filePath: filePath,
+      localPos: event.localPosition,
+      globalPos: event.position,
+      highlighter: highlighter,
+      diagnostics: diagnostics,
+    );
+    if (_isCmdHoverModPressed()) {
+      _dismissHoverPopup();
+      _scheduleCmdHover(controller, filePath, event.localPosition, highlighter);
+      return;
+    }
+    _clearCmdHover();
+    _scheduleDocHover(
+      controller: controller,
+      filePath: filePath,
+      localPos: event.localPosition,
+      globalPos: event.position,
+      highlighter: highlighter,
+      diagnostics: diagnostics,
+    );
+  }
+
+  void _onCodePointerExit() {
+    _lastPointer = null;
+    _clearCmdHover();
+    _hoverTimer?.cancel();
+    _hoverTimer = null;
+    if (_hoverOverlay != null) _scheduleHoverDismiss();
+  }
+
+  void _scheduleCmdHover(
+    CodeEditorController controller,
+    String filePath,
+    Offset localPos,
+    DocumentHighlighter highlighter,
+  ) {
+    if (widget.onCheckDeclaration == null) return;
+    final lines = controller.lines;
+    final pos = _positionAt(localPos, lines, highlighter, controller.folds);
+    final id = identifierAt(controller.text, pos.line, pos.col);
+    if (id == null) {
+      _clearCmdHover();
+      return;
+    }
+    final version = controller.version;
+    // 同一 (文档版本, 行, 词) 命中缓存:立刻生效,不重复请求
+    final cached = _cmdHoverCache;
+    if (cached != null &&
+        cached.controller == controller &&
+        cached.version == version &&
+        cached.line == pos.line &&
+        cached.start == id.start &&
+        cached.end == id.end) {
+      _cmdHoverTimer?.cancel();
+      _cmdHoverPending = null;
+      final next = cached.navigable ? (controller: controller, line: pos.line, start: id.start, end: id.end) : null;
+      if (_cmdHoverLink != next) {
+        _cmdHoverLink = next;
+        if (mounted) setState(() {});
+      }
+      return;
+    }
+    final pending = _cmdHoverPending;
+    if (pending != null &&
+        pending.controller == controller &&
+        pending.version == version &&
+        pending.line == pos.line &&
+        pending.start == id.start &&
+        pending.end == id.end) {
+      return;
+    }
+    _clearCmdHover();
+    _cmdHoverPending = (controller: controller, version: version, line: pos.line, start: id.start, end: id.end);
+    final serial = ++_cmdHoverSerial;
+    _cmdHoverTimer = Timer(widget.cmdHoverDelay, () async {
+      if (!mounted || serial != _cmdHoverSerial || controller.isDisposed || controller.version != version) return;
+      if (!_isCmdHoverModPressed()) {
+        _clearCmdHover();
+        return;
+      }
+      final ok = await widget.onCheckDeclaration!(filePath, controller, pos.line, pos.col);
+      if (!mounted || serial != _cmdHoverSerial || controller.isDisposed || controller.version != version) return;
+      _cmdHoverCache = (controller: controller, version: version, line: pos.line, start: id.start, end: id.end, navigable: ok);
+      if (!_isCmdHoverModPressed()) {
+        _clearCmdHover();
+        return;
+      }
+      if (ok) {
+        _cmdHoverLink = (controller: controller, line: pos.line, start: id.start, end: id.end);
+        setState(() {});
+      }
+    });
+  }
+
+  void _scheduleDocHover({
+    required CodeEditorController controller,
+    required String filePath,
+    required Offset localPos,
+    required Offset globalPos,
+    required DocumentHighlighter highlighter,
+    required List<EditorDiagnostic> diagnostics,
+  }) {
+    final lines = controller.lines;
+    if (lines.isEmpty) return;
+    final pos = _positionAt(localPos, lines, highlighter, controller.folds);
+    final lineText = lines[pos.line];
+    final id = identifierAt(controller.text, pos.line, pos.col);
+    final diags = diagnosticsAtPosition(diagnostics, lineText, pos.line, pos.col);
+    if (id == null && diags.isEmpty) {
+      _hoverTimer?.cancel();
+      _hoverTimer = null;
+      if (_hoverOverlay != null) _scheduleHoverDismiss();
+      return;
+    }
+    final wordStart = id?.start ?? pos.col;
+    final wordEnd = id?.end ?? pos.col;
+    final key = (controller: controller, version: controller.version, line: pos.line, start: wordStart, end: wordEnd);
+    if (_hoverOverlay != null && _hoverAnchorKey == key) {
+      _hoverDismissTimer?.cancel();
+      return;
+    }
+    _hoverTimer?.cancel();
+    _hoverTimer = Timer(widget.hoverDelay, () {
+      _showHoverAt(
+        controller: controller,
+        filePath: filePath,
+        line: pos.line,
+        col: pos.col,
+        wordStart: wordStart,
+        wordEnd: wordEnd,
+        diagnostics: diagnostics,
+        anchorGlobal: Offset(globalPos.dx, globalPos.dy + _lineHeight * 0.6),
+      );
+    });
+  }
+
+  void _showQuickDocumentation(CodeEditorController controller, String filePath, {required bool isPrimary}) {
+    final pos = controller.cursorPosition;
+    final lines = controller.lines;
+    if (lines.isEmpty) return;
+    final hl = _highlightFor(controller, filePath, lines);
+    final lineText = lines[pos.line];
+    final id = identifierAt(controller.text, pos.line, pos.col);
+    final key = isPrimary ? _primaryCodeKey : _secondaryCodeKey;
+    final box = key.currentContext?.findRenderObject() as RenderBox?;
+    Offset anchor;
+    if (box != null && box.hasSize) {
+      final x = _padH + _xForCol(hl, pos.line, lineText, id?.start ?? pos.col);
+      final row = controller.folds.rowOfLine(pos.line);
+      final y = _padV + (row + 1) * _lineHeight;
+      anchor = box.localToGlobal(Offset(x, y));
+    } else {
+      anchor = const Offset(120, 120);
+    }
+    final diags = isPrimary ? widget.diagnostics : (widget.secondaryTab?.diagnostics ?? const <EditorDiagnostic>[]);
+    _showHoverAt(
+      controller: controller,
+      filePath: filePath,
+      line: pos.line,
+      col: pos.col,
+      wordStart: id?.start ?? pos.col,
+      wordEnd: id?.end ?? pos.col,
+      diagnostics: diags,
+      anchorGlobal: anchor,
+    );
+  }
+
+  Future<void> _showHoverAt({
+    required CodeEditorController controller,
+    required String filePath,
+    required int line,
+    required int col,
+    required int wordStart,
+    required int wordEnd,
+    required List<EditorDiagnostic> diagnostics,
+    required Offset anchorGlobal,
+  }) async {
+    final serial = ++_hoverSerial;
+    final version = controller.version;
+    final lines = controller.lines;
+    if (line < 0 || line >= lines.length) return;
+    final diags = diagnosticsAtPosition(diagnostics, lines[line], line, col);
+    final hover = widget.onHover == null ? null : await widget.onHover!(filePath, controller, line, col);
+    if (!mounted || serial != _hoverSerial || controller.isDisposed || controller.version != version) return;
+
+    final doc = hover?.markdown.trim() ?? '';
+    if (diags.isEmpty && doc.isEmpty) {
+      _dismissHoverPopup();
+      return;
+    }
+
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) return;
+    _hoverOverlay?.remove();
+    _hoverDismissTimer?.cancel();
+    _hoverAnchorKey = (controller: controller, version: version, line: line, start: wordStart, end: wordEnd);
+
+    final screen = MediaQuery.sizeOf(context);
+    const maxW = 540.0;
+    const maxH = 340.0;
+    final left = anchorGlobal.dx.clamp(8.0, math.max(8.0, screen.width - maxW - 8.0)).toDouble();
+    final showAbove = anchorGlobal.dy + 220 > screen.height && anchorGlobal.dy > 200;
+
+    _hoverOverlay = OverlayEntry(
+      builder: (_) => Positioned(
+        left: left,
+        top: showAbove ? null : anchorGlobal.dy.clamp(8.0, math.max(8.0, screen.height - 80.0)).toDouble(),
+        bottom: showAbove ? (screen.height - anchorGlobal.dy + _lineHeight).clamp(8.0, math.max(8.0, screen.height - 80.0)).toDouble() : null,
+        child: MouseRegion(
+          onEnter: (_) {
+            _pointerInHoverPopup = true;
+            _hoverDismissTimer?.cancel();
+          },
+          onExit: (_) {
+            _pointerInHoverPopup = false;
+            _scheduleHoverDismiss();
+          },
+          child: LspHoverPopup(
+            diagnostics: diags,
+            markdown: doc.isEmpty ? null : doc,
+            scheme: _appearance.colorScheme,
+            maxWidth: maxW,
+            maxHeight: maxH,
+          ),
+        ),
+      ),
+    );
+    overlay.insert(_hoverOverlay!);
   }
 
   void _initScrollControllers() {
@@ -460,6 +816,8 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
     super.didUpdateWidget(oldWidget);
 
     if (widget.activeFile != oldWidget.activeFile) {
+      _dismissHoverPopup();
+      _clearCmdHover();
       _fetchDiffHunks();
       _activeHunkOverlay = null;
       _syncImeForMode();
@@ -496,6 +854,10 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    HardwareKeyboard.instance.removeHandler(_onGlobalKeyEvent);
+    _dismissHoverPopup();
+    _clearCmdHover();
     for (final f in _finds.values) {
       f.dispose();
     }
@@ -699,6 +1061,12 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
       return KeyEventResult.ignored;
     }
 
+    // Esc 先关悬停浮层
+    if (event.logicalKey == LogicalKeyboardKey.escape && _hoverOverlay != null) {
+      _dismissHoverPopup();
+      return KeyEventResult.handled;
+    }
+
     // 编辑:当前文件中查找(⌘F)、下一个 / 上一个(⌘G / ⇧⌘G);Esc 关掉查找条
     if (_handleFindKeys(controller, event) == KeyEventResult.handled) return KeyEventResult.handled;
     if (event.logicalKey == LogicalKeyboardKey.escape && (_finds[controller]?.open ?? false)) {
@@ -724,8 +1092,16 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
 
     // 转到声明(默认 ⌘B)
     if (widget.onGotoDeclaration != null && _isShortcut(KeymapIds.gotoDeclaration, event)) {
+      _dismissHoverPopup();
       final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
       if (path != null) widget.onGotoDeclaration!(path, controller);
+      return KeyEventResult.handled;
+    }
+
+    // 快速文档(默认 F1 / Ctrl+Q,IntelliJ 的 QuickJavaDoc)
+    if (_isShortcut(KeymapIds.quickJavaDoc, event)) {
+      final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
+      if (path != null) _showQuickDocumentation(controller, path, isPrimary: isPrimary);
       return KeyEventResult.handled;
     }
 
@@ -1314,7 +1690,15 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
-                    child: SingleChildScrollView(
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (n) {
+                        if (n is ScrollStartNotification || n is ScrollUpdateNotification) {
+                          _dismissHoverPopup();
+                          _clearCmdHover();
+                        }
+                        return false;
+                      },
+                      child: SingleChildScrollView(
                       controller: verticalScroll,
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1406,6 +1790,8 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
                                 child: Listener(
                                 behavior: HitTestBehavior.opaque,
                                 onPointerDown: (event) {
+                                  _dismissHoverPopup();
+                                  _clearCmdHover();
                                   if (event.buttons != kPrimaryButton) return;
                                   focusNode.requestFocus();
                                   imeBridge?.attach();
@@ -1421,7 +1807,18 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
                                 },
                                 // 代码区至少铺满视口:点击最长行右侧的空白也能把光标放到该行末尾。
                                 // 高度按全部行数给足(滚动条长度正确),里面只摆视口附近的行。
+                                child: MouseRegion(
+                                cursor: _cmdHoverLink?.controller == controller ? SystemMouseCursors.click : SystemMouseCursors.text,
+                                onHover: (e) => _onCodePointerHover(
+                                  e,
+                                  controller: controller,
+                                  filePath: filePath,
+                                  highlighter: highlighter,
+                                  diagnostics: diagnostics,
+                                ),
+                                onExit: (_) => _onCodePointerExit(),
                                 child: ConstrainedBox(
+                                key: isPrimary ? _primaryCodeKey : _secondaryCodeKey,
                                 constraints: BoxConstraints(minWidth: viewport.maxWidth),
                                 child: SizedBox(
                                   width: _contentWidth(controller),
@@ -1458,8 +1855,9 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
                                   ),
                                 ),
                                 ),
-                              ),
+                                ), // MouseRegion
                               ), // Listener
+                            ), // GestureDetector
                             ), // ContextMenuRegion
                             ),
                             ),
@@ -1467,6 +1865,7 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
                         ],
                       ),
                     ),
+                    ), // NotificationListener
                   ),
                   _buildRightErrorStripe(lines.length, diagnostics: diagnostics, controller: controller),
                 ],
@@ -2209,7 +2608,11 @@ class _EditorViewWidgetState extends State<EditorViewWidget> {
 
     final lineDiags = diagnostics.where((d) => d.line == lineIndex).toList();
     // 没用到的变量 / 字段 / import:文字变灰,不画下划线(IntelliJ 的做法)
-    final spans = colorDiagnosticRanges(hl.spansAt(lineIndex), lineText, lineDiags, lineIndex);
+    var spans = colorDiagnosticRanges(hl.spansAt(lineIndex), lineText, lineDiags, lineIndex);
+    final cmdLink = _cmdHoverLink;
+    if (cmdLink != null && cmdLink.controller == controller && cmdLink.line == lineIndex) {
+      spans = underlineSpanRange(spans, cmdLink.start, cmdLink.end);
+    }
     final hasWarning = lineDiags.any((d) => d.isWarning);
 
     final sel = controller.selection;

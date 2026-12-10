@@ -391,6 +391,59 @@ class LspWorkspaceEdit {
   bool get isEmpty => operations.isEmpty;
 }
 
+/// `textDocument/hover` 的解析结果:[markdown] 为可直接渲染的 Markdown 文本,[range] 为可选的高亮范围。
+class LspHover {
+  const LspHover({required this.markdown, this.range});
+
+  final String markdown;
+  final LspRange? range;
+}
+
+/// 解析 LSP `textDocument/hover` 返回值(兼容 `MarkupContent`、字符串、`{language, value}` 以及数组形式)。
+/// 内容为空时返回 null。
+LspHover? parseLspHover(Object? raw) {
+  if (raw is! Map) return null;
+  final contents = raw['contents'];
+  if (contents == null) return null;
+
+  String? itemToMarkdown(Object? item) {
+    if (item is String) {
+      final t = item.trim();
+      return t.isEmpty ? null : t;
+    }
+    if (item is Map) {
+      final value = item['value'];
+      if (value is! String) return null;
+      final t = value.trim();
+      if (t.isEmpty) return null;
+      final lang = item['language'];
+      if (lang is String) {
+        final fence = lang.trim();
+        return '```$fence\n$t\n```';
+      }
+      // MarkupContent: kind = 'markdown' | 'plaintext'
+      return t;
+    }
+    return null;
+  }
+
+  final parts = <String>[];
+  if (contents is List) {
+    for (final item in contents) {
+      final md = itemToMarkdown(item);
+      if (md != null) parts.add(md);
+    }
+  } else {
+    final md = itemToMarkdown(contents);
+    if (md != null) parts.add(md);
+  }
+  if (parts.isEmpty) return null;
+
+  final rawRange = raw['range'];
+  final range = rawRange is Map ? LspRange.fromJson(rawRange) : null;
+  return LspHover(markdown: parts.join('\n\n---\n\n'), range: range);
+}
+
 /// 校验一组 [LspTextEdit] 并按「起点升序、终点升序、原始下标升序」排序。
 /// 发现逆序范围(`start > end`)或重叠范围时抛出 [FormatException]。
 ///

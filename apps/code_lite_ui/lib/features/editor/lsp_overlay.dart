@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
-import '../../core/theme/intellij_theme.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+
 import '../../core/l10n/l10n.dart';
+import '../../core/theme/intellij_theme.dart';
+import 'markdown/markdown_preview.dart' show CodeBlockBuilder;
+import 'syntax/color_schemes.dart';
 
 /// Diagnostics display models for the editor.
 class EditorDiagnostic {
@@ -148,326 +152,230 @@ List<TextSpan> colorDiagnosticRanges(List<TextSpan> spans, String lineText, Iter
   return out;
 }
 
-/// Floating Hover Tooltip Card in IntelliJ Darcula styling.
-class LspHoverTooltip extends StatelessWidget {
-  final String signature;
-  final String? docComment;
-  final VoidCallback? onGotoDefinition;
-  final VoidCallback? onFindReferences;
-
-  const LspHoverTooltip({
-    super.key,
-    required this.signature,
-    this.docComment,
-    this.onGotoDefinition,
-    this.onFindReferences,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 420),
-      decoration: BoxDecoration(
-        color: const Color(0xFF2B2D30),
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: const Color(0xFF43454A), width: 1),
-        boxShadow: const [
-          BoxShadow(color: Colors.black54, blurRadius: 8, offset: Offset(0, 4)),
-        ],
-      ),
-      padding: const EdgeInsets.all(10),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header: Code Signature
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFF1E1F22),
-              borderRadius: BorderRadius.circular(3),
-            ),
-            child: Text(
-              signature,
-              style: const TextStyle(
-                color: Color(0xFFFFC66D),
-                fontSize: 11,
-                fontFamily: 'monospace',
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-
-          if (docComment != null && docComment!.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              docComment!,
-              style: const TextStyle(
-                color: IntelliJTheme.textPrimary,
-                fontSize: 11,
-                height: 1.4,
-              ),
-            ),
-          ],
-
-          const SizedBox(height: 10),
-          const Divider(color: Color(0xFF3C3F41), height: 1),
-          const SizedBox(height: 6),
-
-          // Actions: F12 Definition, Alt+F7 References
-          Row(
-            children: [
-              if (onGotoDefinition != null)
-                InkWell(
-                  onTap: onGotoDefinition,
-                  child: Text(
-                    tr('转到定义 (F12)', 'Go to Definition (F12)'),
-                    style: const TextStyle(color: IntelliJTheme.accentBlue, fontSize: 10),
-                  ),
-                ),
-              const Spacer(),
-              if (onFindReferences != null)
-                InkWell(
-                  onTap: onFindReferences,
-                  child: Text(
-                    tr('查找用法 (Alt+F7)', 'Find Usages (Alt+F7)'),
-                    style: const TextStyle(color: Color(0xFF9876AA), fontSize: 10),
-                  ),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
+/// 找出 [lineIndex]:[col] 位置覆盖到的非 Unnecessary 诊断(错误排在警告前面)。
+/// 按产品决策,未使用的符号(isUnnecessary)只变灰,悬停不弹提示。
+List<EditorDiagnostic> diagnosticsAtPosition(
+  Iterable<EditorDiagnostic> diagnostics,
+  String lineText,
+  int lineIndex,
+  int col,
+) {
+  final hits = <EditorDiagnostic>[];
+  for (final d in diagnostics) {
+    if (d.isUnnecessary) continue;
+    final range = _rangeOnLine(d, lineText, lineIndex);
+    if (range == null) continue;
+    if (col >= range.$1 && col <= range.$2) {
+      hits.add(d);
+    }
   }
+  hits.sort((a, b) => a.severity.compareTo(b.severity));
+  return hits;
 }
 
-/// Completion Dropdown Popover in IntelliJ Darcula styling.
-class LspCompletionPopover extends StatelessWidget {
-  final List<dynamic> items;
-  final int selectedIndex;
-  final ValueChanged<int> onSelect;
-  final ValueChanged<dynamic> onAccept;
+/// 给一行的 [spans] 中 [start]..[end) 范围加上下划线与链接色(⌘+悬停可跳声明的视觉反馈)。
+List<TextSpan> underlineSpanRange(
+  List<TextSpan> spans,
+  int start,
+  int end, {
+  Color color = const Color(0xFF589DF6),
+}) {
+  if (end <= start) return spans;
+  final out = <TextSpan>[];
+  var pos = 0;
+  for (final span in spans) {
+    final text = span.text ?? '';
+    final cuts = <int>{start - pos, end - pos}.where((c) => c > 0 && c < text.length).toList()..sort();
+    var from = 0;
+    for (final cut in [...cuts, text.length]) {
+      if (cut == from && text.isNotEmpty) continue;
+      final piece = text.substring(from, cut);
+      final idx = pos + from;
+      final inLink = idx >= start && idx < end;
+      out.add(
+        inLink
+            ? TextSpan(
+                text: piece,
+                style: (span.style ?? const TextStyle()).copyWith(
+                  color: color,
+                  decoration: TextDecoration.underline,
+                  decorationColor: color,
+                ),
+              )
+            : TextSpan(text: piece, style: span.style),
+      );
+      from = cut;
+    }
+    pos += text.length;
+  }
+  return out;
+}
 
-  const LspCompletionPopover({
+/// IntelliJ 风格的悬停浮层:上半部分显示该位置的诊断(错误 / 警告),下半部分用 Markdown 渲染语言服务器文档,
+/// 代码块复用编辑器配色着色。
+class LspHoverPopup extends StatelessWidget {
+  const LspHoverPopup({
     super.key,
-    required this.items,
-    required this.selectedIndex,
-    required this.onSelect,
-    required this.onAccept,
+    this.diagnostics = const [],
+    this.markdown,
+    required this.scheme,
+    this.moreActionsLabel,
+    this.onMoreActions,
+    this.maxWidth = 540,
+    this.maxHeight = 340,
   });
+
+  final List<EditorDiagnostic> diagnostics;
+  final String? markdown;
+  final EditorColorScheme scheme;
+
+  /// 例如「更多操作… (⌥⏎)」,阶段 3 接上快速修复后显示在诊断下方。
+  final String? moreActionsLabel;
+  final VoidCallback? onMoreActions;
+  final double maxWidth;
+  final double maxHeight;
 
   @override
   Widget build(BuildContext context) {
-    if (items.isEmpty) return const SizedBox.shrink();
+    final hasDiags = diagnostics.isNotEmpty;
+    final doc = markdown?.trim() ?? '';
+    final hasDoc = doc.isNotEmpty;
+    if (!hasDiags && !hasDoc) return const SizedBox.shrink();
 
-    return Container(
-      width: 320,
-      height: 200,
-      decoration: BoxDecoration(
-        color: const Color(0xFF2B2D30),
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: const Color(0xFF43454A)),
-        boxShadow: const [
-          BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(0, 4)),
-        ],
-      ),
-      child: ListView.builder(
-        itemCount: items.length,
-        itemBuilder: (context, index) {
-          final item = items[index];
-          final label = item['label'] as String? ?? '';
-          final kind = (item['kind'] as num?)?.toInt() ?? 1;
-          final detail = item['detail'] as String? ?? '';
-          final isSelected = index == selectedIndex;
-
-          final (badge, badgeColor) = _badgeForKind(kind);
-
-          return InkWell(
-            onTap: () {
-              onSelect(index);
-              onAccept(item);
-            },
-            child: Container(
-              color: isSelected ? const Color(0xFF214283) : Colors.transparent,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: Row(
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        constraints: BoxConstraints(maxWidth: maxWidth, maxHeight: maxHeight),
+        decoration: BoxDecoration(
+          color: IntelliJTheme.popupBg,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: IntelliJTheme.border, width: 1),
+          boxShadow: const [
+            BoxShadow(color: Colors.black54, blurRadius: 12, offset: Offset(0, 4)),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(5),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: SelectionArea(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Kind Badge
-                  Container(
-                    width: 16,
-                    height: 16,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: badgeColor.withOpacity(0.2),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                    child: Text(
-                      badge,
-                      style: TextStyle(
-                        color: badgeColor,
-                        fontSize: 9,
-                        fontWeight: FontWeight.bold,
+                  if (hasDiags) ...[
+                    for (var i = 0; i < diagnostics.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 6),
+                      _DiagnosticRow(diagnostic: diagnostics[i]),
+                    ],
+                    if (onMoreActions != null && moreActionsLabel != null) ...[
+                      const SizedBox(height: 6),
+                      InkWell(
+                        onTap: onMoreActions,
+                        borderRadius: BorderRadius.circular(3),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                          child: Text(
+                            moreActionsLabel!,
+                            style: const TextStyle(color: Color(0xFF589DF6), fontSize: 11),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-
-                  // Label
-                  Expanded(
-                    child: Text(
-                      label,
-                      style: TextStyle(
-                        color: isSelected ? Colors.white : IntelliJTheme.textPrimary,
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-
-                  // Detail / Type
-                  if (detail.isNotEmpty)
-                    Text(
-                      detail,
-                      style: TextStyle(
-                        color: isSelected ? Colors.white70 : IntelliJTheme.textMuted,
-                        fontSize: 10,
-                        fontFamily: 'monospace',
-                      ),
+                    ],
+                  ],
+                  if (hasDiags && hasDoc) ...[
+                    const SizedBox(height: 8),
+                    const Divider(color: IntelliJTheme.borderSubtle, height: 1),
+                    const SizedBox(height: 8),
+                  ],
+                  if (hasDoc)
+                    MarkdownBody(
+                      data: doc,
+                      shrinkWrap: true,
+                      softLineBreak: true,
+                      styleSheet: _hoverMarkdownStyle(Theme.of(context)),
+                      builders: {'pre': CodeBlockBuilder(scheme)},
                     ),
                 ],
               ),
             ),
-          );
-        },
+          ),
+        ),
       ),
     );
   }
 
-  (String, Color) _badgeForKind(int kind) {
-    switch (kind) {
-      case 2:
-      case 3:
-        return ('m', const Color(0xFFFFC66D)); // Method / Function
-      case 4:
-      case 5:
-        return ('f', const Color(0xFF9876AA)); // Field
-      case 7:
-      case 22:
-        return ('c', const Color(0xFF6897BB)); // Class / Struct
-      case 13:
-        return ('e', const Color(0xFF499C54)); // Enum
-      case 14:
-        return ('k', const Color(0xFFCC7832)); // Keyword
-      default:
-        return ('v', const Color(0xFFA9B7C6)); // Variable
-    }
+  MarkdownStyleSheet _hoverMarkdownStyle(ThemeData theme) {
+    const mono = TextStyle(
+      fontFamily: IntelliJMetrics.codeFontFamily,
+      fontFamilyFallback: IntelliJMetrics.codeFontFallback,
+    );
+    const body = TextStyle(color: IntelliJTheme.textHigh, fontSize: 12, height: 1.45);
+    return MarkdownStyleSheet.fromTheme(theme).copyWith(
+      p: body,
+      pPadding: EdgeInsets.zero,
+      a: const TextStyle(color: Color(0xFF589DF6), decoration: TextDecoration.none),
+      h1: body.copyWith(fontSize: 14, fontWeight: FontWeight.w700),
+      h2: body.copyWith(fontSize: 13, fontWeight: FontWeight.w700),
+      h3: body.copyWith(fontSize: 12, fontWeight: FontWeight.w700),
+      em: body.copyWith(fontStyle: FontStyle.italic),
+      strong: body.copyWith(fontWeight: FontWeight.w700),
+      code: mono.copyWith(fontSize: 11.5, color: IntelliJTheme.textHigh, backgroundColor: const Color(0xFF2B2D30)),
+      codeblockPadding: EdgeInsets.zero,
+      codeblockDecoration: const BoxDecoration(),
+      blockquote: body.copyWith(color: IntelliJTheme.textSecondary),
+      blockquotePadding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+      blockquoteDecoration: const BoxDecoration(border: Border(left: BorderSide(color: IntelliJTheme.border, width: 3))),
+      listBullet: body,
+      listIndent: 16,
+      blockSpacing: 8,
+      horizontalRuleDecoration: const BoxDecoration(border: Border(top: BorderSide(color: IntelliJTheme.borderSubtle))),
+    );
   }
 }
 
-/// Rename Refactoring Dialog.
-class LspRenameDialog extends StatefulWidget {
-  final String currentName;
-  final ValueChanged<String> onRename;
+class _DiagnosticRow extends StatelessWidget {
+  const _DiagnosticRow({required this.diagnostic});
 
-  const LspRenameDialog({
-    super.key,
-    required this.currentName,
-    required this.onRename,
-  });
-
-  @override
-  State<LspRenameDialog> createState() => _LspRenameDialogState();
-}
-
-class _LspRenameDialogState extends State<LspRenameDialog> {
-  late TextEditingController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(text: widget.currentName);
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
+  final EditorDiagnostic diagnostic;
 
   @override
   Widget build(BuildContext context) {
-    return Dialog(
-      backgroundColor: const Color(0xFF2B2D30),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(6),
-        side: const BorderSide(color: Color(0xFF43454A)),
-      ),
-      child: Container(
-        width: 360,
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              tr('重命名重构 (LSP 工作区编辑)', 'Rename Refactoring (LSP Workspace Edit)'),
-              style: const TextStyle(
-                color: IntelliJTheme.textHigh,
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _controller,
-              autofocus: true,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12,
-                fontFamily: 'monospace',
-              ),
-              decoration: InputDecoration(
-                labelText: tr('新名称', 'New Name'),
-                labelStyle: const TextStyle(color: IntelliJTheme.textMuted, fontSize: 11),
-                enabledBorder: const UnderlineInputBorder(
-                  borderSide: BorderSide(color: Color(0xFF43454A)),
-                ),
-                focusedBorder: const UnderlineInputBorder(
-                  borderSide: BorderSide(color: IntelliJTheme.accentBlue),
-                ),
-              ),
-            ),
-            const SizedBox(height: 20),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
+    final (IconData icon, Color color) = switch (diagnostic.severity) {
+      1 => (Icons.error_outline, errorTextColor),
+      2 => (Icons.warning_amber_rounded, IntelliJTheme.accentYellow),
+      _ => (Icons.info_outline, IntelliJTheme.accentBlue),
+    };
+    final suffix = [
+      if (diagnostic.source != null && diagnostic.source!.isNotEmpty) diagnostic.source!,
+      if (diagnostic.code != null && diagnostic.code!.isNotEmpty) diagnostic.code!,
+    ].join(' ');
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(icon, size: 14, color: color),
+        ),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text.rich(
+            TextSpan(
+              style: const TextStyle(color: IntelliJTheme.textHigh, fontSize: 12, height: 1.4),
               children: [
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: Text(tr('取消', 'Cancel'), style: const TextStyle(color: IntelliJTheme.textMuted)),
-                ),
-                const SizedBox(width: 8),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: IntelliJTheme.accentBlue,
-                    foregroundColor: Colors.white,
+                TextSpan(text: diagnostic.message),
+                if (suffix.isNotEmpty)
+                  TextSpan(
+                    text: '  [$suffix]',
+                    style: const TextStyle(color: IntelliJTheme.textMuted, fontSize: 11),
                   ),
-                  onPressed: () {
-                    final newName = _controller.text.trim();
-                    if (newName.isNotEmpty) {
-                      widget.onRename(newName);
-                      Navigator.of(context).pop();
-                    }
-                  },
-                  child: Text(tr('重构', 'Refactor')),
-                ),
               ],
             ),
-          ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }

@@ -39,6 +39,8 @@ export 'lsp_common.dart'
         LspRenameFile,
         LspDeleteFile,
         LspWorkspaceEdit,
+        LspHover,
+        parseLspHover,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -592,6 +594,37 @@ class LspService {
       if (rel == null) return null;
       final start = range['start'] as Map;
       return LspLocation(rel, (start['line'] as num).toInt(), (start['character'] as num).toInt());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// textDocument/hover:[line] / [col] 从 0 起。服务端未就绪、不支持或超时均返回 null。
+  Future<LspHover?> hover(String relPath, String text, int line, int col) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final result = await _request(
+        server,
+        'textDocument/hover',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'position': {'line': line, 'character': col},
+        },
+        timeout: hoverTimeout,
+      );
+      return parseLspHover(result);
     } catch (_) {
       return null;
     }
