@@ -8,12 +8,16 @@ class ImeTextInputBridge implements TextInputClient {
   final CodeEditorController controller;
   final FocusNode focusNode;
 
+  /// 回车动作被外部(如补全浮层确认)消费时返回 true,不再插入换行。
+  final bool Function()? onNewline;
+
   TextInputConnection? _connection;
   TextEditingValue _currentValue = TextEditingValue.empty;
 
   ImeTextInputBridge({
     required this.controller,
     required this.focusNode,
+    this.onNewline,
   });
 
   bool get isAttached => _connection != null && _connection!.attached;
@@ -158,6 +162,7 @@ class ImeTextInputBridge implements TextInputClient {
   @override
   void performAction(TextInputAction action) {
     if (action == TextInputAction.newline || action == TextInputAction.done) {
+      if (onNewline?.call() ?? false) return;
       controller.insertNewline();
     }
   }

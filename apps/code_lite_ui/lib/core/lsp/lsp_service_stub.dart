@@ -32,6 +32,10 @@ export 'lsp_common.dart'
         parseLspCodeActions,
         LspPrepareRenameResult,
         LspRenameResult,
+        LspCompletionItem,
+        LspCompletionList,
+        parseLspCompletionItem,
+        parseLspCompletionList,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -65,6 +69,8 @@ class LspService {
   static const Duration formattingTimeout = Duration(seconds: 5);
   static const Duration referencesTimeout = Duration(seconds: 5);
   static const Duration executeCommandTimeout = Duration(seconds: 5);
+  static const Duration completionTimeout = Duration(seconds: 3);
+  static const Duration completionResolveTimeout = Duration(milliseconds: 500);
 
   LspApplyEditHandler? onApplyEdit;
 
@@ -157,6 +163,25 @@ class LspService {
     int line,
     int col, {
     bool includeDeclaration = false,
+  }) async =>
+      null;
+
+  List<String> completionTriggerCharacters(String relPath) => const [];
+
+  Future<LspCompletionList?> completion(
+    String relPath,
+    String text,
+    int line,
+    int col, {
+    int triggerKind = 1,
+    String? triggerCharacter,
+  }) async =>
+      null;
+
+  Future<LspCompletionItem?> resolveCompletionItem(
+    String relPath,
+    LspCompletionItem item, {
+    Duration? timeout,
   }) async =>
       null;
 

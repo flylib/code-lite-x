@@ -558,6 +558,145 @@ class LspRenameResult {
   final String? errorMessage;
 }
 
+/// 一条 LSP 代码补全候选(`CompletionItem`)。
+class LspCompletionItem {
+  const LspCompletionItem({
+    required this.label,
+    this.kind = 1,
+    this.detail,
+    this.documentation,
+    this.deprecated = false,
+    this.preselect = false,
+    this.sortText,
+    this.filterText,
+    this.insertText,
+    this.insertTextFormat = 1,
+    this.textEdit,
+    this.insertRange,
+    this.replaceRange,
+    this.additionalTextEdits = const [],
+    this.data,
+    this.raw = const {},
+  });
+
+  final String label;
+  final int kind;
+  final String? detail;
+  final String? documentation;
+  final bool deprecated;
+  final bool preselect;
+  final String? sortText;
+  final String? filterText;
+  final String? insertText;
+
+  /// 1 = PlainText, 2 = Snippet。
+  final int insertTextFormat;
+  final LspTextEdit? textEdit;
+
+  /// InsertReplaceEdit 支持时:Enter 用 [insertRange],Tab 用 [replaceRange]。
+  final LspRange? insertRange;
+  final LspRange? replaceRange;
+  final List<LspTextEdit> additionalTextEdits;
+  final Object? data;
+  final Map<String, dynamic> raw;
+
+  bool get isSnippet => insertTextFormat == 2;
+  String get effectiveFilterText => (filterText != null && filterText!.isNotEmpty) ? filterText! : label;
+  String get effectiveSortText => (sortText != null && sortText!.isNotEmpty) ? sortText! : label;
+  String get effectiveInsertText => textEdit?.newText ?? insertText ?? label;
+  bool get canResolve => data != null;
+}
+
+/// `textDocument/completion` 响应。
+class LspCompletionList {
+  const LspCompletionList({required this.items, this.isIncomplete = false});
+
+  final List<LspCompletionItem> items;
+  final bool isIncomplete;
+}
+
+String? _parseCompletionDoc(Object? raw) {
+  if (raw is String) {
+    final t = raw.trim();
+    return t.isEmpty ? null : t;
+  }
+  if (raw is Map) {
+    final v = raw['value'];
+    if (v is String) {
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+  }
+  return null;
+}
+
+LspCompletionItem? parseLspCompletionItem(Object? raw) {
+  if (raw is! Map) return null;
+  final map = Map<String, dynamic>.from(raw);
+  final label = map['label'] as String? ?? '';
+  if (label.isEmpty) return null;
+
+  final tags = [for (final t in (map['tags'] as List? ?? const [])) if (t is num) t.toInt()];
+  final deprecated = map['deprecated'] == true || tags.contains(1);
+
+  LspTextEdit? textEdit;
+  LspRange? insertRange;
+  LspRange? replaceRange;
+  final rawEdit = map['textEdit'];
+  if (rawEdit is Map) {
+    final newText = rawEdit['newText'] as String? ?? '';
+    if (rawEdit['range'] is Map) {
+      textEdit = LspTextEdit(LspRange.fromJson(rawEdit['range'] as Map), newText);
+    } else if (rawEdit['insert'] is Map && rawEdit['replace'] is Map) {
+      insertRange = LspRange.fromJson(rawEdit['insert'] as Map);
+      replaceRange = LspRange.fromJson(rawEdit['replace'] as Map);
+      textEdit = LspTextEdit(insertRange, newText);
+    }
+  }
+
+  final additional = <LspTextEdit>[];
+  final rawAdditional = map['additionalTextEdits'];
+  if (rawAdditional is List) {
+    for (final e in rawAdditional) {
+      if (e is Map) additional.add(LspTextEdit.fromJson(e));
+    }
+  }
+
+  return LspCompletionItem(
+    label: label,
+    kind: (map['kind'] as num?)?.toInt() ?? 1,
+    detail: map['detail'] as String?,
+    documentation: _parseCompletionDoc(map['documentation']),
+    deprecated: deprecated,
+    preselect: map['preselect'] == true,
+    sortText: map['sortText'] as String?,
+    filterText: map['filterText'] as String?,
+    insertText: map['insertText'] as String?,
+    insertTextFormat: (map['insertTextFormat'] as num?)?.toInt() ?? 1,
+    textEdit: textEdit,
+    insertRange: insertRange,
+    replaceRange: replaceRange,
+    additionalTextEdits: additional,
+    data: map['data'],
+    raw: map,
+  );
+}
+
+LspCompletionList? parseLspCompletionList(Object? raw) {
+  if (raw == null) return null;
+  if (raw is List) {
+    final items = [for (final e in raw) if (parseLspCompletionItem(e) case final item?) item];
+    return LspCompletionList(items: items, isIncomplete: false);
+  }
+  if (raw is Map) {
+    final rawItems = raw['items'];
+    if (rawItems is! List) return null;
+    final items = [for (final e in rawItems) if (parseLspCompletionItem(e) case final item?) item];
+    return LspCompletionList(items: items, isIncomplete: raw['isIncomplete'] == true);
+  }
+  return null;
+}
+
 /// 校验一组 [LspTextEdit] 并按「起点升序、终点升序、原始下标升序」排序。
 /// 发现逆序范围(`start > end`)或重叠范围时抛出 [FormatException]。
 ///

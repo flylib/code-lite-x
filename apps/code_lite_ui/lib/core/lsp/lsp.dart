@@ -26,6 +26,10 @@ export 'lsp_common.dart'
         parseLspCodeActions,
         LspPrepareRenameResult,
         LspRenameResult,
+        LspCompletionItem,
+        LspCompletionList,
+        parseLspCompletionItem,
+        parseLspCompletionList,
         validateAndSortTextEdits,
         applyTextEdits;
 export 'lsp_service_stub.dart' if (dart.library.io) 'lsp_service.dart';

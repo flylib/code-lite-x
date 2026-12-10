@@ -115,6 +115,10 @@ void handle(Map msg) {
             'documentFormattingProvider': true,
             'documentRangeFormattingProvider': true,
             'referencesProvider': true,
+            'completionProvider': {
+              'resolveProvider': true,
+              'triggerCharacters': ['.', '::'],
+            },
             'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
@@ -294,6 +298,41 @@ void handle(Map msg) {
           ],
         });
       }
+    case 'textDocument/completion':
+      final pos = params['position'] as Map;
+      final line = (pos['line'] as num).toInt();
+      if (line == 99) {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else {
+        send({
+          'id': id,
+          'result': {
+            'isIncomplete': true,
+            'items': [
+              {
+                'label': 'println',
+                'kind': 3,
+                'detail': 'macro',
+                'insertText': r'println!("$1")$0',
+                'insertTextFormat': 2,
+                'data': {'id': 'println'},
+              },
+              {'label': 'print', 'kind': 3},
+            ],
+          },
+        });
+      }
+    case 'completionItem/resolve':
+      send({
+        'id': id,
+        'result': {
+          ...params,
+          'documentation': {'kind': 'markdown', 'value': 'Prints to stdout with newline.'},
+          'additionalTextEdits': [
+            {'range': rng(0, 0, 0, 0), 'newText': '// auto-import\n'},
+          ],
+        },
+      });
     case 'workspace/executeCommand':
       final cmd = params['command'] as String? ?? '';
       final cmdArgs = (params['arguments'] as List?) ?? const [];
@@ -312,6 +351,7 @@ void handle(Map msg) {
           if (!td.containsKey('formatting')) 'formatting',
           if (!td.containsKey('rangeFormatting')) 'rangeFormatting',
           if (!td.containsKey('references')) 'references',
+          if ((((td['completion'] as Map?)?['completionItem'] as Map?)?['snippetSupport']) != true) 'completion.snippetSupport',
           if (ws['applyEdit'] != true) 'workspace.applyEdit',
           if (wsEdit['documentChanges'] != true) 'workspace.workspaceEdit.documentChanges',
           if (!((wsEdit['resourceOperations'] as List?)?.contains('rename') ?? false)) 'workspace.workspaceEdit.rename',
@@ -1730,6 +1770,41 @@ int main(int argc, char **argv) {
 
         // -32601 平滑降级返回 null
         expect(await lsp.references('lib.rs', 'fn helper() {}', 99, 0), isNull);
+      } finally {
+        await lsp.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('textDocument/completion、triggerCharacters 与 completionItem/resolve', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_comp_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        await lsp.didOpen('lib.rs', 'fn main() { pr }');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        expect(lsp.completionTriggerCharacters('lib.rs'), ['.', '::']);
+
+        final list = await lsp.completion('lib.rs', 'fn main() { pr }', 0, 14, triggerKind: 1);
+        expect(list, isNotNull);
+        expect(list!.isIncomplete, isTrue);
+        expect(list.items.map((i) => i.label).toList(), ['println', 'print']);
+        expect(list.items.first.isSnippet, isTrue);
+
+        final resolved = await lsp.resolveCompletionItem('lib.rs', list.items.first);
+        expect(resolved?.documentation, contains('Prints to stdout'));
+        expect(resolved?.additionalTextEdits.length, 1);
+
+        // -32601 平滑降级返回 null
+        expect(await lsp.completion('lib.rs', 'fn main() {}', 99, 0), isNull);
       } finally {
         await lsp.dispose();
         await root.delete(recursive: true);

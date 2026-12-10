@@ -13,10 +13,12 @@ import 'blame.dart';
 import 'context_menu_region.dart';
 import 'editor_appearance.dart';
 import '../../core/client/api_client.dart';
-import '../../core/lsp/lsp.dart' show LspHover;
+import '../../core/lsp/lsp.dart' show LspCompletionItem, LspHover, LspPosition, LspRange, LspTextEdit;
 import '../../core/theme/app_icons.dart';
 import '../../core/theme/intellij_theme.dart';
 import 'code_editor_controller.dart';
+import 'completion_popup.dart';
+import 'completion_snippet.dart';
 import 'editor_session_manager.dart';
 import 'find_bar.dart';
 import 'folding.dart';
@@ -120,6 +122,12 @@ class EditorViewWidget extends StatefulWidget {
   /// 重新格式化代码(⌥⌘L / Ctrl+Alt+L,有选区格式化选区,否则整篇格式化)。
   final Future<void> Function(String path, CodeEditorController controller)? onReformatCode;
 
+  /// 代码补全数据源(自动触发 + ⌃Space / ⌥⎋ 手动触发);为 null 时不弹补全。
+  final EditorCompletionProvider? completionProvider;
+
+  /// 自动补全打字防抖(默认 120ms,测试里可调短)。
+  final Duration completionDebounce;
+
   /// 鼠标悬停触发文档的停顿时间(默认 500ms,测试里可调短)。
   final Duration hoverDelay;
 
@@ -163,6 +171,8 @@ class EditorViewWidget extends StatefulWidget {
     this.onShowCodeActions,
     this.onRenameSymbol,
     this.onReformatCode,
+    this.completionProvider,
+    this.completionDebounce = const Duration(milliseconds: 120),
     this.hoverDelay = const Duration(milliseconds: 500),
     this.cmdHoverDelay = const Duration(milliseconds: 150),
     this.onBeforeJump,
@@ -309,6 +319,31 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     List<EditorDiagnostic> diagnostics,
   })? _lastPointer;
 
+  // ---------------------------------------------------------------------------
+  // 代码补全(自动触发 / ⌃Space / 本地过滤 / isIncomplete / resolve / snippet)
+  // ---------------------------------------------------------------------------
+  OverlayEntry? _completionOverlay;
+  CodeEditorController? _completionController;
+  String? _completionPath;
+  bool _completionIsPrimary = true;
+  int _completionLine = 0;
+  int _completionStartCol = 0;
+  List<LspCompletionItem> _completionRawItems = const [];
+  List<CompletionMatch> _completionMatches = const [];
+  bool _completionIncomplete = false;
+  int _completionSelected = 0;
+  String? _completionResolvedDoc;
+  bool _completionShowDocs = true;
+  Timer? _completionTriggerTimer;
+  Timer? _completionDocTimer;
+  int _completionSerial = 0;
+  int _completionDocSerial = 0;
+  bool _applyingCompletion = false;
+
+  /// 正在进行的 snippet 占位符跳转会话(Tab / Shift+Tab 跳占位符,Esc / 移出退出)。
+  SnippetSession? _snippetSession;
+  CodeEditorController? _snippetController;
+
   @override
   void initState() {
     super.initState();
@@ -323,6 +358,7 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     _imeBridge = ImeTextInputBridge(
       controller: _controller,
       focusNode: _focusNode,
+      onNewline: () => _handleImeNewline(_controller),
     );
 
     // 只在焦点就在编辑器本身时挂输入法:焦点在里面的查找框上时(hasFocus 仍为真)要让给查找框
@@ -331,6 +367,7 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
         if (!_previewOnly) _imeBridge.attach();
       } else {
         _imeBridge.detach();
+        if (_completionController == _controller) _dismissCompletion();
       }
     });
 
@@ -346,15 +383,18 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
 
   void _initSecondaryBridge() {
     if (widget.secondaryTab != null) {
+      final secCtrl = widget.secondaryTab!.controller;
       _secondaryImeBridge = ImeTextInputBridge(
-        controller: widget.secondaryTab!.controller,
+        controller: secCtrl,
         focusNode: _secondaryFocusNode,
+        onNewline: () => _handleImeNewline(secCtrl),
       );
       _secondaryFocusNode.addListener(() {
         if (_secondaryFocusNode.hasPrimaryFocus) {
           _secondaryImeBridge?.attach();
         } else {
           _secondaryImeBridge?.detach();
+          if (_completionController == secCtrl) _dismissCompletion();
         }
       });
     }
@@ -383,6 +423,450 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     }
 
     _controller.addTextListener(_onControllerText);
+    _controller.addChangeListener(_onPrimaryEdit);
+  }
+
+  void _onPrimaryEdit(EditorTextChange change) => _onEditorTextChange(_controller, widget.activeFile, change, isPrimary: true);
+
+  bool _handleImeNewline(CodeEditorController controller) {
+    if (_completionOverlay != null && _completionController == controller && _completionMatches.isNotEmpty) {
+      unawaited(_acceptCompletion(replaceMode: false));
+      return true;
+    }
+    return false;
+  }
+
+  static bool _isAsciiIdentChar(int c) =>
+      (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36;
+
+  static bool _isAsciiIdentStart(int c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
+
+  void _clearSnippet() {
+    _snippetSession = null;
+    _snippetController = null;
+  }
+
+  void _dismissCompletion() {
+    _completionTriggerTimer?.cancel();
+    _completionTriggerTimer = null;
+    _completionDocTimer?.cancel();
+    _completionDocTimer = null;
+    _completionSerial++;
+    _completionDocSerial++;
+    _completionOverlay?.remove();
+    _completionOverlay = null;
+    _completionController = null;
+    _completionPath = null;
+    _completionRawItems = const [];
+    _completionMatches = const [];
+    _completionIncomplete = false;
+    _completionSelected = 0;
+    _completionResolvedDoc = null;
+  }
+
+  void _onEditorTextChange(CodeEditorController controller, String filePath, EditorTextChange change, {required bool isPrimary}) {
+    // 1. 维护 snippet 占位符偏移
+    if (_snippetSession != null && _snippetController == controller) {
+      if (change.reset) {
+        _clearSnippet();
+      } else {
+        final startOff = controller.offsetOf(change.start);
+        final removedLen = change.start.line == change.end.line ? (change.end.col - change.start.col) : 0;
+        _snippetSession!.onEdit(startOff, startOff + removedLen, change.text.length);
+      }
+    }
+
+    if (_applyingCompletion) return;
+
+    // 2. 中文 / 日文输入法正在组字:立即关闭并不触发补全
+    if (controller.composingRange.isValid && !controller.composingRange.isCollapsed) {
+      _dismissCompletion();
+      return;
+    }
+
+    // 多行改动 / 重置文档:关闭补全
+    if (change.reset || change.text.contains('\n') || change.start.line != change.end.line) {
+      _dismissCompletion();
+      return;
+    }
+
+    // 需要等本次 _edit 把光标更新完毕后再读光标和当前行文字
+    scheduleMicrotask(() {
+      if (!mounted || controller.isDisposed || _applyingCompletion) return;
+      if (controller.composingRange.isValid && !controller.composingRange.isCollapsed) {
+        _dismissCompletion();
+        return;
+      }
+      _afterEditForCompletion(controller, filePath, change, isPrimary: isPrimary);
+    });
+  }
+
+  void _afterEditForCompletion(CodeEditorController controller, String filePath, EditorTextChange change, {required bool isPrimary}) {
+    final provider = widget.completionProvider;
+    if (provider == null) return;
+    final pos = controller.cursorPosition;
+    final lines = controller.lines;
+    if (pos.line < 0 || pos.line >= lines.length) {
+      _dismissCompletion();
+      return;
+    }
+    final lineText = lines[pos.line];
+    final col = pos.col.clamp(0, lineText.length);
+
+    // A. 补全浮层已开着:先本地即时过滤;若是 isIncomplete 再防抖重拉
+    if (_completionOverlay != null && _completionController == controller) {
+      if (pos.line != _completionLine || col < _completionStartCol) {
+        _dismissCompletion();
+        return;
+      }
+      final query = lineText.substring(_completionStartCol, col);
+      final trig = change.text.isNotEmpty ? _matchingTrigger(provider.triggerCharacters(filePath), lineText, col) : null;
+      if (trig != null) {
+        _triggerCompletionNow(controller, filePath, isPrimary: isPrimary, triggerKind: 2, triggerCharacter: trig);
+        return;
+      }
+      if (query.isNotEmpty && !query.codeUnits.every(_isAsciiIdentChar)) {
+        _dismissCompletion();
+        return;
+      }
+      _completionMatches = filterAndRankCompletions(_completionRawItems, query);
+      _completionSelected = 0;
+      _completionResolvedDoc = null;
+      if (_completionMatches.isEmpty && !_completionIncomplete) {
+        _dismissCompletion();
+        return;
+      }
+      if (_completionMatches.isEmpty) {
+        _completionOverlay?.remove();
+        _completionOverlay = null;
+      } else {
+        _rebuildCompletionOverlay();
+        _scheduleCompletionDocResolve();
+      }
+      if (_completionIncomplete) {
+        _completionTriggerTimer?.cancel();
+        _completionTriggerTimer = Timer(const Duration(milliseconds: 150), () {
+          if (mounted && !controller.isDisposed && _completionController == controller) {
+            _triggerCompletionNow(controller, filePath, isPrimary: isPrimary, triggerKind: 3);
+          }
+        });
+      }
+      return;
+    }
+
+    // B. 补全浮层未开:有就绪语言服务器时自动触发
+    if (!provider.hasServer(filePath)) return;
+    if (change.text.isEmpty) return;
+
+    final triggers = provider.triggerCharacters(filePath);
+    final trig = _matchingTrigger(triggers, lineText, col);
+    if (trig != null) {
+      _completionTriggerTimer?.cancel();
+      _triggerCompletionNow(controller, filePath, isPrimary: isPrimary, triggerKind: 2, triggerCharacter: trig);
+      return;
+    }
+
+    // 输入 ASCII 标识符字符:120ms 防抖自动弹出
+    if (change.text.length == 1 && _isAsciiIdentChar(change.text.codeUnitAt(0))) {
+      final wordStart = _wordStartBefore(lineText, col);
+      if (wordStart < col && _isAsciiIdentStart(lineText.codeUnitAt(wordStart))) {
+        _completionTriggerTimer?.cancel();
+        _completionTriggerTimer = Timer(widget.completionDebounce, () {
+          if (!mounted || controller.isDisposed) return;
+          if (controller.composingRange.isValid && !controller.composingRange.isCollapsed) return;
+          _triggerCompletionNow(controller, filePath, isPrimary: isPrimary, triggerKind: 1);
+        });
+      }
+    }
+  }
+
+  String? _matchingTrigger(List<String> triggers, String lineText, int col) {
+    final before = lineText.substring(0, col);
+    for (final t in triggers) {
+      if (t.isNotEmpty && before.endsWith(t)) return t;
+    }
+    return null;
+  }
+
+  int _wordStartBefore(String lineText, int col) {
+    var s = col.clamp(0, lineText.length);
+    while (s > 0 && _isAsciiIdentChar(lineText.codeUnitAt(s - 1))) {
+      s--;
+    }
+    return s;
+  }
+
+  int _wordEndAfter(String lineText, int col) {
+    var e = col.clamp(0, lineText.length);
+    while (e < lineText.length && _isAsciiIdentChar(lineText.codeUnitAt(e))) {
+      e++;
+    }
+    return e;
+  }
+
+  void _triggerManualCompletion(CodeEditorController controller, String filePath, {required bool isPrimary}) {
+    final provider = widget.completionProvider;
+    if (provider == null || !provider.hasServer(filePath)) {
+      showNotice(context, tr('代码补全需要语言服务器', 'Code completion requires a language server'));
+      return;
+    }
+    _dismissHoverPopup();
+    _completionTriggerTimer?.cancel();
+    _triggerCompletionNow(controller, filePath, isPrimary: isPrimary, triggerKind: 1, manual: true);
+  }
+
+  Future<void> _triggerCompletionNow(
+    CodeEditorController controller,
+    String filePath, {
+    required bool isPrimary,
+    required int triggerKind,
+    String? triggerCharacter,
+    bool manual = false,
+  }) async {
+    final provider = widget.completionProvider;
+    if (provider == null || !provider.hasServer(filePath)) return;
+    if (controller.composingRange.isValid && !controller.composingRange.isCollapsed) return;
+
+    final serial = ++_completionSerial;
+    final startVersion = controller.version;
+    final pos = controller.cursorPosition;
+    final lines = controller.lines;
+    if (pos.line < 0 || pos.line >= lines.length) return;
+    final lineText = lines[pos.line];
+    final col = pos.col.clamp(0, lineText.length);
+    final startCol = triggerKind == 2 ? col : _wordStartBefore(lineText, col);
+
+    final list = await provider.request(
+      filePath,
+      controller,
+      pos.line,
+      col,
+      triggerKind: triggerKind,
+      triggerCharacter: triggerCharacter,
+    );
+    if (!mounted || serial != _completionSerial || controller.isDisposed) return;
+    if (controller.composingRange.isValid && !controller.composingRange.isCollapsed) {
+      _dismissCompletion();
+      return;
+    }
+    final curPos = controller.cursorPosition;
+    if (curPos.line != pos.line || curPos.col < startCol) {
+      _dismissCompletion();
+      return;
+    }
+    if (controller.version != startVersion && curPos.col < col) {
+      _dismissCompletion();
+      return;
+    }
+    final curLine = controller.lines[curPos.line];
+    final curQuery = curLine.substring(startCol, curPos.col.clamp(startCol, curLine.length));
+    if (curQuery.isNotEmpty && !curQuery.codeUnits.every(_isAsciiIdentChar)) {
+      _dismissCompletion();
+      return;
+    }
+
+    if (list == null || list.items.isEmpty) {
+      _dismissCompletion();
+      if (manual) showNotice(context, tr('没有建议', 'No suggestions'));
+      return;
+    }
+
+    final ranked = filterAndRankCompletions(list.items, curQuery);
+    if (ranked.isEmpty) {
+      _dismissCompletion();
+      if (manual) showNotice(context, tr('没有建议', 'No suggestions'));
+      return;
+    }
+
+    _completionController = controller;
+    _completionPath = filePath;
+    _completionIsPrimary = isPrimary;
+    _completionLine = pos.line;
+    _completionStartCol = startCol;
+    _completionRawItems = list.items;
+    _completionMatches = ranked;
+    _completionIncomplete = list.isIncomplete;
+    _completionSelected = 0;
+    _completionResolvedDoc = null;
+    _dismissHoverPopup();
+    _rebuildCompletionOverlay();
+    _scheduleCompletionDocResolve();
+  }
+
+  void _rebuildCompletionOverlay() {
+    final controller = _completionController;
+    final filePath = _completionPath;
+    if (controller == null || filePath == null || _completionMatches.isEmpty) {
+      _completionOverlay?.remove();
+      _completionOverlay = null;
+      return;
+    }
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) return;
+
+    final anchor = _caretAnchorGlobal(
+      controller,
+      filePath,
+      isPrimary: _completionIsPrimary,
+      atLine: _completionLine,
+      atCol: _completionStartCol,
+    );
+    final screen = MediaQuery.sizeOf(context);
+    final sel = _completionSelected.clamp(0, _completionMatches.length - 1);
+    final selectedItem = _completionMatches[sel].item;
+    final doc = _completionResolvedDoc ?? selectedItem.documentation;
+    final hasDoc = _completionShowDocs && doc != null && doc.trim().isNotEmpty;
+    final totalW = CompletionPopup.listWidth + (hasDoc ? CompletionPopup.docWidth + 4 : 0);
+    final left = anchor.dx.clamp(8.0, math.max(8.0, screen.width - totalW - 8.0)).toDouble();
+    final showAbove = anchor.dy + CompletionPopup.maxHeight > screen.height && anchor.dy > CompletionPopup.maxHeight;
+    final top = showAbove ? null : anchor.dy.clamp(8.0, math.max(8.0, screen.height - 80.0)).toDouble();
+    final bottom = showAbove
+        ? (screen.height - anchor.dy + _lineHeight).clamp(8.0, math.max(8.0, screen.height - 80.0)).toDouble()
+        : null;
+
+    _completionOverlay?.remove();
+    _completionOverlay = OverlayEntry(
+      builder: (_) => _buildCompletionEntry(left: left, top: top, bottom: bottom),
+    );
+    overlay.insert(_completionOverlay!);
+  }
+
+  Widget _buildCompletionEntry({required double left, double? top, double? bottom}) {
+    if (_completionMatches.isEmpty) return const SizedBox.shrink();
+    final sel = _completionSelected.clamp(0, _completionMatches.length - 1);
+    final selectedItem = _completionMatches[sel].item;
+    final doc = _completionResolvedDoc ?? selectedItem.documentation;
+    return Positioned(
+      left: left,
+      top: top,
+      bottom: bottom,
+      child: CompletionPopup(
+        matches: _completionMatches,
+        selectedIndex: sel,
+        scheme: _appearance.colorScheme,
+        selectedDocumentation: doc,
+        showDocumentation: _completionShowDocs,
+        onSelectIndex: (i) {
+          _completionSelected = i;
+          _completionResolvedDoc = null;
+          _rebuildCompletionOverlay();
+          _scheduleCompletionDocResolve();
+        },
+        onAccept: (item) => unawaited(_acceptCompletion(replaceMode: false, explicitItem: item)),
+      ),
+    );
+  }
+
+  void _moveCompletionSelection(int delta) {
+    if (_completionMatches.isEmpty) return;
+    final len = _completionMatches.length;
+    _completionSelected = (_completionSelected + delta) % len;
+    if (_completionSelected < 0) _completionSelected += len;
+    _completionResolvedDoc = null;
+    _rebuildCompletionOverlay();
+    _scheduleCompletionDocResolve();
+  }
+
+  void _scheduleCompletionDocResolve() {
+    _completionDocTimer?.cancel();
+    if (!_completionShowDocs || _completionMatches.isEmpty) return;
+    final sel = _completionSelected.clamp(0, _completionMatches.length - 1);
+    final item = _completionMatches[sel].item;
+    final path = _completionPath;
+    final resolve = widget.completionProvider?.resolve;
+    if (path == null || resolve == null || !item.canResolve || item.documentation != null) return;
+    final serial = ++_completionDocSerial;
+    _completionDocTimer = Timer(const Duration(milliseconds: 150), () async {
+      final resolved = await resolve(path, item, timeout: const Duration(seconds: 1));
+      if (!mounted || serial != _completionDocSerial || _completionOverlay == null) return;
+      if (resolved?.documentation != null) {
+        _completionResolvedDoc = resolved!.documentation;
+        _rebuildCompletionOverlay();
+      }
+    });
+  }
+
+  Future<void> _acceptCompletion({required bool replaceMode, LspCompletionItem? explicitItem}) async {
+    final controller = _completionController;
+    final path = _completionPath;
+    if (controller == null || path == null || _completionMatches.isEmpty) {
+      _dismissCompletion();
+      return;
+    }
+    final sel = _completionSelected.clamp(0, _completionMatches.length - 1);
+    var item = explicitItem ?? _completionMatches[sel].item;
+    final startVersion = controller.version;
+    final line = _completionLine;
+    final startCol = _completionStartCol;
+    final caretCol = controller.cursorPosition.col;
+    final isPrimary = _completionIsPrimary;
+    _dismissCompletion();
+
+    // 若服务端带 data 且尚缺 additionalTextEdits(自动导包),快速 resolve 一次(≤500ms)
+    final resolve = widget.completionProvider?.resolve;
+    if (resolve != null && item.canResolve && item.additionalTextEdits.isEmpty) {
+      final resolved = await resolve(path, item, timeout: const Duration(milliseconds: 500));
+      if (!mounted || controller.isDisposed || controller.version != startVersion) return;
+      if (resolved != null) item = resolved;
+    }
+
+    final lines = controller.lines;
+    if (line < 0 || line >= lines.length) return;
+    final lineText = lines[line];
+    final wordEnd = _wordEndAfter(lineText, caretCol);
+    final LspRange primaryRange;
+    if (replaceMode) {
+      primaryRange = item.replaceRange ??
+          item.textEdit?.range ??
+          LspRange(LspPosition(line, startCol.clamp(0, lineText.length)), LspPosition(line, wordEnd));
+    } else {
+      primaryRange = item.insertRange ??
+          item.textEdit?.range ??
+          LspRange(LspPosition(line, startCol.clamp(0, lineText.length)), LspPosition(line, caretCol.clamp(startCol, lineText.length)));
+    }
+
+    final rawInsert = item.effectiveInsertText;
+    final parsed = item.isSnippet ? parseLspSnippet(rawInsert) : ParsedSnippet(rawInsert, const []);
+
+    final primaryStartOff = controller.offsetOf(EditorPosition(primaryRange.start.line, primaryRange.start.character));
+    var offsetShift = 0;
+    for (final add in item.additionalTextEdits) {
+      if (add.range.end <= primaryRange.start) {
+        final sOff = controller.offsetOf(EditorPosition(add.range.start.line, add.range.start.character));
+        final eOff = controller.offsetOf(EditorPosition(add.range.end.line, add.range.end.character));
+        final norm = add.newText.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+        offsetShift += norm.length - (eOff - sOff);
+      }
+    }
+
+    final allEdits = <LspTextEdit>[
+      ...item.additionalTextEdits,
+      LspTextEdit(primaryRange, parsed.text),
+    ];
+
+    _applyingCompletion = true;
+    try {
+      controller.applyBatchEdits(allEdits);
+    } on FormatException {
+      controller.applyBatchEdits([LspTextEdit(primaryRange, parsed.text)]);
+      offsetShift = 0;
+    } finally {
+      _applyingCompletion = false;
+    }
+
+    final baseOff = primaryStartOff + offsetShift;
+    if (parsed.stops.isNotEmpty) {
+      final session = SnippetSession(baseOffset: baseOff, stops: parsed.stops);
+      _snippetSession = session;
+      _snippetController = controller;
+      final first = session.current;
+      controller.setSelection(controller.positionOf(first.start), controller.positionOf(first.end));
+    } else {
+      _clearSnippet();
+      controller.setCursor(controller.positionOf(baseOff + parsed.text.length));
+    }
+
+    (isPrimary ? _imeBridge : _secondaryImeBridge)?.syncState();
   }
 
   void _onControllerText() {
@@ -396,6 +880,7 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
       _dismissHoverPopup();
+      _dismissCompletion();
       _clearCmdHover();
     }
   }
@@ -864,6 +1349,8 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
 
     if (widget.activeFile != oldWidget.activeFile) {
       _dismissHoverPopup();
+      _dismissCompletion();
+      _clearSnippet();
       _clearCmdHover();
       _fetchDiffHunks();
       _activeHunkOverlay = null;
@@ -877,9 +1364,14 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
 
     if (widget.controller != oldWidget.controller) {
       _controller.removeTextListener(_onControllerText);
+      _controller.removeChangeListener(_onPrimaryEdit);
       if (_ownsController) _controller.dispose();
       _initController();
-      _imeBridge = ImeTextInputBridge(controller: _controller, focusNode: _focusNode);
+      _imeBridge = ImeTextInputBridge(
+        controller: _controller,
+        focusNode: _focusNode,
+        onNewline: () => _handleImeNewline(_controller),
+      );
     } else if (_ownsController &&
         widget.codeContent != oldWidget.codeContent &&
         widget.codeContent != _controller.text) {
@@ -904,6 +1396,8 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_onGlobalKeyEvent);
     _dismissHoverPopup();
+    _dismissCompletion();
+    _clearSnippet();
     _clearCmdHover();
     for (final f in _finds.values) {
       f.dispose();
@@ -925,6 +1419,7 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     _focusNode.dispose();
     _secondaryFocusNode.dispose();
     _controller.removeTextListener(_onControllerText);
+    _controller.removeChangeListener(_onPrimaryEdit);
     for (final entry in _blame.entries) {
       entry.value.dispose(entry.key);
     }
@@ -1108,7 +1603,59 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
       return KeyEventResult.ignored;
     }
 
-    // Esc 先关悬停浮层
+    // 补全浮层开着时:接管 ↑/↓/PageUp/PageDown/Enter/Tab/Esc/F1
+    if (_completionOverlay != null && _completionController == controller) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        _dismissCompletion();
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+        _moveCompletionSelection(1);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+        _moveCompletionSelection(-1);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.pageDown) {
+        _moveCompletionSelection(8);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.pageUp) {
+        _moveCompletionSelection(-8);
+        return KeyEventResult.handled;
+      }
+      if ((event.logicalKey == LogicalKeyboardKey.enter || event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+          !isCmd &&
+          !isAlt &&
+          !isShift) {
+        unawaited(_acceptCompletion(replaceMode: false));
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.tab && !isCmd && !isAlt && !isShift) {
+        unawaited(_acceptCompletion(replaceMode: true));
+        return KeyEventResult.handled;
+      }
+      if (_isShortcut(KeymapIds.quickJavaDoc, event)) {
+        _completionShowDocs = !_completionShowDocs;
+        _rebuildCompletionOverlay();
+        _scheduleCompletionDocResolve();
+        return KeyEventResult.handled;
+      }
+    }
+
+    // 手动触发代码补全(默认 ⌃Space / macOS 备用 ⌥⎋,IntelliJ 的 CodeCompletion)
+    if (widget.completionProvider != null && _isShortcut(KeymapIds.codeCompletion, event)) {
+      final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
+      if (path != null) _triggerManualCompletion(controller, path, isPrimary: isPrimary);
+      return KeyEventResult.handled;
+    }
+
+    // Esc 退出 snippet 模式或关悬停浮层
+    if (event.logicalKey == LogicalKeyboardKey.escape && _snippetSession != null && _snippetController == controller) {
+      _clearSnippet();
+      return KeyEventResult.handled;
+    }
     if (event.logicalKey == LogicalKeyboardKey.escape && _hoverOverlay != null) {
       _dismissHoverPopup();
       return KeyEventResult.handled;
@@ -1359,8 +1906,18 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
       return KeyEventResult.handled;
     }
 
-    // Tab / Shift+Tab(⌃⇥ 是 Switcher,不在这里)
+    // Tab / Shift+Tab(⌃⇥ 是 Switcher,不在这里):在 snippet 会话中优先跳占位符
     if (event.logicalKey == LogicalKeyboardKey.tab && !isCmd) {
+      if (_snippetSession != null && _snippetController == controller && !isAlt) {
+        final next = isShift ? _snippetSession!.retreat() : _snippetSession!.advance();
+        if (next != null) {
+          controller.setSelection(controller.positionOf(next.start), controller.positionOf(next.end));
+          if (!_snippetSession!.hasNext && next.start == next.end) _clearSnippet();
+          imeBridge?.syncState();
+          return KeyEventResult.handled;
+        }
+        _clearSnippet();
+      }
       if (isShift) {
         controller.unindent();
       } else {
@@ -1772,6 +2329,7 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
                       onNotification: (n) {
                         if (n is ScrollStartNotification || n is ScrollUpdateNotification) {
                           _dismissHoverPopup();
+                          _dismissCompletion();
                           _clearCmdHover();
                         }
                         return false;
@@ -1869,6 +2427,8 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
                                 behavior: HitTestBehavior.opaque,
                                 onPointerDown: (event) {
                                   _dismissHoverPopup();
+                                  _dismissCompletion();
+                                  _clearSnippet();
                                   _clearCmdHover();
                                   if (event.buttons != kPrimaryButton) return;
                                   focusNode.requestFocus();

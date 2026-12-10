@@ -46,6 +46,10 @@ export 'lsp_common.dart'
         parseLspCodeActions,
         LspPrepareRenameResult,
         LspRenameResult,
+        LspCompletionItem,
+        LspCompletionList,
+        parseLspCompletionItem,
+        parseLspCompletionList,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -274,6 +278,8 @@ class LspService {
   static const Duration formattingTimeout = Duration(seconds: 5);
   static const Duration referencesTimeout = Duration(seconds: 5);
   static const Duration executeCommandTimeout = Duration(seconds: 5);
+  static const Duration completionTimeout = Duration(seconds: 3);
+  static const Duration completionResolveTimeout = Duration(milliseconds: 500);
 
   /// 服务端发来 `workspace/applyEdit`(或客户端落地 `java.apply.workspaceEdit`)时的回调。
   LspApplyEditHandler? onApplyEdit;
@@ -965,6 +971,116 @@ class LspService {
     }
   }
 
+  /// 该文件所属语言服务器声明的补全触发字符(如 `.`、`::`、`->`、`@`);未就绪返回空。
+  List<String> completionTriggerCharacters(String relPath) {
+    if (_disposed || disabled) return const [];
+    final lang = languageIdFor(relPath);
+    if (lang == null) return const [];
+    final group = lspServerGroupFor(lang);
+    if (group == null) return const [];
+    final server = _servers[group];
+    if (server == null || server.fallback || server.ready == null) return const [];
+    final provider = server.capabilities['completionProvider'];
+    if (provider is Map) {
+      final chars = provider['triggerCharacters'];
+      if (chars is List) {
+        return [for (final c in chars) if (c is String && c.isNotEmpty) c];
+      }
+      return const ['.'];
+    }
+    return provider == true ? const ['.'] : const [];
+  }
+
+  /// textDocument/completion:获取 [line]:[col] 处的补全候选列表。
+  /// [triggerKind]: 1 = 手动调用(⌃Space), 2 = 触发字符(如 `.`), 3 = 重新触发(isIncomplete)。
+  Future<LspCompletionList?> completion(
+    String relPath,
+    String text,
+    int line,
+    int col, {
+    int triggerKind = 1,
+    String? triggerCharacter,
+  }) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final rpc = await _requestWithError(
+        server,
+        'textDocument/completion',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'position': {'line': line, 'character': col},
+          'context': {
+            'triggerKind': triggerKind,
+            if (triggerCharacter != null) 'triggerCharacter': triggerCharacter,
+          },
+        },
+        timeout: completionTimeout,
+      );
+      if (rpc.hasError || rpc.timedOut) return null;
+      return parseLspCompletionList(rpc.result);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// completionItem/resolve:延迟补全文档、detail 与 additionalTextEdits(自动导包)。
+  Future<LspCompletionItem?> resolveCompletionItem(
+    String relPath,
+    LspCompletionItem item, {
+    Duration? timeout,
+  }) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final rpc = await _requestWithError(
+        server,
+        'completionItem/resolve',
+        item.raw,
+        timeout: timeout ?? completionResolveTimeout,
+      );
+      if (rpc.hasError || rpc.timedOut) return null;
+      final resolved = parseLspCompletionItem(rpc.result);
+      if (resolved == null) return null;
+      return LspCompletionItem(
+        label: resolved.label.isNotEmpty ? resolved.label : item.label,
+        kind: resolved.kind,
+        detail: resolved.detail ?? item.detail,
+        documentation: resolved.documentation ?? item.documentation,
+        deprecated: resolved.deprecated || item.deprecated,
+        preselect: resolved.preselect || item.preselect,
+        sortText: resolved.sortText ?? item.sortText,
+        filterText: resolved.filterText ?? item.filterText,
+        insertText: resolved.insertText ?? item.insertText,
+        insertTextFormat: resolved.insertTextFormat,
+        textEdit: resolved.textEdit ?? item.textEdit,
+        insertRange: resolved.insertRange ?? item.insertRange,
+        replaceRange: resolved.replaceRange ?? item.replaceRange,
+        additionalTextEdits: resolved.additionalTextEdits.isNotEmpty ? resolved.additionalTextEdits : item.additionalTextEdits,
+        data: resolved.data ?? item.data,
+        raw: resolved.raw,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// workspace/symbol:问所有在跑的语言服务器,只留工作区里的结果。没有服务端时返回空。
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async {
     if (_disposed || query.trim().isEmpty) return const [];
@@ -1464,6 +1580,21 @@ class LspService {
           'formatting': {'dynamicRegistration': false},
           'rangeFormatting': {'dynamicRegistration': false},
           'references': {'dynamicRegistration': false},
+          'completion': {
+            'dynamicRegistration': false,
+            'completionItem': {
+              'snippetSupport': true,
+              'commitCharactersSupport': false,
+              'documentationFormat': ['markdown', 'plaintext'],
+              'deprecatedSupport': true,
+              'preselectSupport': true,
+              'insertReplaceSupport': true,
+              'resolveSupport': {
+                'properties': ['documentation', 'detail', 'additionalTextEdits'],
+              },
+            },
+            'contextSupport': true,
+          },
         },
       },
     };

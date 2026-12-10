@@ -238,6 +238,28 @@ class ApiClient {
   }) =>
       _lsp.references(path, text, line, col, includeDeclaration: includeDeclaration);
 
+  /// 服务端声明的代码补全触发字符(如 `.`、`::`、`->`、`@`)。
+  List<String> lspCompletionTriggerCharacters(String path) => _lsp.completionTriggerCharacters(path);
+
+  /// 代码补全(`textDocument/completion`)。
+  Future<LspCompletionList?> lspCompletion(
+    String path,
+    String text,
+    int line,
+    int col, {
+    int triggerKind = 1,
+    String? triggerCharacter,
+  }) =>
+      _lsp.completion(path, text, line, col, triggerKind: triggerKind, triggerCharacter: triggerCharacter);
+
+  /// 延迟解析补全项文档与 `additionalTextEdits`(`completionItem/resolve`)。
+  Future<LspCompletionItem?> lspResolveCompletionItem(
+    String path,
+    LspCompletionItem item, {
+    Duration? timeout,
+  }) =>
+      _lsp.resolveCompletionItem(path, item, timeout: timeout);
+
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
 

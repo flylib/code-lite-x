@@ -313,6 +313,12 @@ class CodeEditorController extends ChangeNotifier {
   }
 
   /// 文档内位置 → UTF-16 偏移。
+  int offsetOf(EditorPosition pos) => _offsetOf(_clampPosition(pos));
+
+  /// UTF-16 偏移 → 文档内位置。
+  EditorPosition positionOf(int offset) => _positionOf(offset.clamp(0, _length));
+
+  /// 文档内位置 → UTF-16 偏移。
   int _offsetOf(EditorPosition pos) {
     var offset = 0;
     for (var i = 0; i < pos.line && i < _lines.length; i++) {

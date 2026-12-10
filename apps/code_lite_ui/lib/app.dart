@@ -28,6 +28,7 @@ import 'features/commit/commit_panel.dart';
 import 'features/commit/diff_tab.dart';
 import 'features/editor/code_actions_popup.dart';
 import 'features/editor/code_editor_controller.dart' show CodeEditorController, EditorPosition;
+import 'features/editor/completion_popup.dart' show EditorCompletionProvider;
 import 'features/editor/editor_appearance.dart';
 import 'features/editor/disk_conflict_banner.dart';
 import 'features/editor/editor_session_manager.dart';
@@ -931,6 +932,22 @@ class _EditorRegion extends StatelessWidget {
             sessions: sessions,
             path: path,
             controller: controller,
+          ),
+          completionProvider: EditorCompletionProvider(
+            hasServer: client.hasReadyLspServerFor,
+            triggerCharacters: client.lspCompletionTriggerCharacters,
+            request: (path, controller, line, col, {required triggerKind, triggerCharacter}) async {
+              await sessions.flushLspSync(path);
+              return client.lspCompletion(
+                path,
+                controller.text,
+                line,
+                col,
+                triggerKind: triggerKind,
+                triggerCharacter: triggerCharacter,
+              );
+            },
+            resolve: (path, item, {timeout}) => client.lspResolveCompletionItem(path, item, timeout: timeout),
           ),
           onBeforeJump: sessions.recordJump,
           specialTabBuilder: (id) => _specialTab(context, id, workspace, sessions),
