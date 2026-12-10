@@ -531,6 +531,33 @@ List<LspCodeAction> parseLspCodeActions(Object? raw) {
   return [for (final e in indexed) e.$2];
 }
 
+/// `textDocument/prepareRename` 的解析结果。
+class LspPrepareRenameResult {
+  const LspPrepareRenameResult({
+    required this.supported,
+    required this.canRename,
+    this.range,
+    this.placeholder,
+    this.errorMessage,
+  });
+
+  /// false 表示服务端返回 -32601(不支持 prepareRename),调用方应退回光标处的标识符。
+  final bool supported;
+  final bool canRename;
+  final LspRange? range;
+  final String? placeholder;
+  final String? errorMessage;
+}
+
+/// `textDocument/rename` 的结果。
+class LspRenameResult {
+  const LspRenameResult({this.edit, this.unsupported = false, this.errorMessage});
+
+  final Map<String, dynamic>? edit;
+  final bool unsupported;
+  final String? errorMessage;
+}
+
 /// 校验一组 [LspTextEdit] 并按「起点升序、终点升序、原始下标升序」排序。
 /// 发现逆序范围(`start > end`)或重叠范围时抛出 [FormatException]。
 ///

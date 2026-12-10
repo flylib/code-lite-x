@@ -44,6 +44,8 @@ export 'lsp_common.dart'
         LspCommand,
         LspCodeAction,
         parseLspCodeActions,
+        LspPrepareRenameResult,
+        LspRenameResult,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -699,6 +701,122 @@ class LspService {
       );
     } catch (_) {
       return null;
+    }
+  }
+
+  /// textDocument/prepareRename:探测 [line]:[col] 处的符号是否可重命名。
+  /// 服务端返回 -32601 时返回 `supported: false, canRename: true`,调用方平滑跳过。
+  Future<LspPrepareRenameResult> prepareRename(String relPath, String text, int line, int col) async {
+    try {
+      if (_disposed || disabled) {
+        return const LspPrepareRenameResult(supported: false, canRename: false);
+      }
+      final lang = languageIdFor(relPath);
+      if (lang == null) return const LspPrepareRenameResult(supported: false, canRename: false);
+      final group = lspServerGroupFor(lang);
+      if (group == null) return const LspPrepareRenameResult(supported: false, canRename: false);
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) {
+        return const LspPrepareRenameResult(supported: false, canRename: false);
+      }
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final rpc = await _requestWithError(
+        server,
+        'textDocument/prepareRename',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'position': {'line': line, 'character': col},
+        },
+        timeout: renameTimeout,
+      );
+      if (rpc.isMethodNotFound) {
+        return const LspPrepareRenameResult(supported: false, canRename: true);
+      }
+      if (rpc.timedOut) {
+        return LspPrepareRenameResult(
+          supported: true,
+          canRename: false,
+          errorMessage: tr('语言服务器响应超时', 'Language server timed out'),
+        );
+      }
+      if (rpc.hasError) {
+        return LspPrepareRenameResult(supported: true, canRename: false, errorMessage: rpc.errorMessage);
+      }
+      final res = rpc.result;
+      if (res == null) {
+        return const LspPrepareRenameResult(supported: true, canRename: false);
+      }
+      if (res is Map) {
+        if (res['defaultBehavior'] == true) {
+          return const LspPrepareRenameResult(supported: true, canRename: true);
+        }
+        if (res['range'] is Map) {
+          return LspPrepareRenameResult(
+            supported: true,
+            canRename: true,
+            range: LspRange.fromJson(res['range'] as Map),
+            placeholder: res['placeholder'] as String?,
+          );
+        }
+        if (res['start'] is Map && res['end'] is Map) {
+          return LspPrepareRenameResult(
+            supported: true,
+            canRename: true,
+            range: LspRange.fromJson(res),
+          );
+        }
+      }
+      return const LspPrepareRenameResult(supported: true, canRename: true);
+    } catch (_) {
+      return const LspPrepareRenameResult(supported: false, canRename: false);
+    }
+  }
+
+  /// textDocument/rename:请求把 [line]:[col] 处的符号重命名为 [newName],返回 WorkspaceEdit。
+  Future<LspRenameResult> rename(String relPath, String text, int line, int col, String newName) async {
+    try {
+      if (_disposed || disabled) return const LspRenameResult(unsupported: true);
+      final lang = languageIdFor(relPath);
+      if (lang == null) return const LspRenameResult(unsupported: true);
+      final group = lspServerGroupFor(lang);
+      if (group == null) return const LspRenameResult(unsupported: true);
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) {
+        return const LspRenameResult(unsupported: true);
+      }
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final rpc = await _requestWithError(
+        server,
+        'textDocument/rename',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'position': {'line': line, 'character': col},
+          'newName': newName,
+        },
+        timeout: renameTimeout,
+      );
+      if (rpc.isMethodNotFound) return const LspRenameResult(unsupported: true);
+      if (rpc.timedOut) {
+        return LspRenameResult(errorMessage: tr('语言服务器响应超时', 'Language server timed out'));
+      }
+      if (rpc.hasError) return LspRenameResult(errorMessage: rpc.errorMessage);
+      final res = rpc.result;
+      if (res is Map) {
+        return LspRenameResult(edit: Map<String, dynamic>.from(res));
+      }
+      return const LspRenameResult();
+    } catch (e) {
+      return LspRenameResult(errorMessage: '$e');
     }
   }
 

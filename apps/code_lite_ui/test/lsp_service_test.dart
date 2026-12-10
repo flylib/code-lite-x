@@ -111,6 +111,7 @@ void handle(Map msg) {
             'documentSymbolProvider': true,
             'hoverProvider': true,
             'codeActionProvider': {'resolveProvider': true},
+            'renameProvider': {'prepareProvider': true},
             'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
@@ -215,6 +216,39 @@ void handle(Map msg) {
               ],
             },
           },
+        },
+      });
+    case 'textDocument/prepareRename':
+      final pos = params['position'] as Map;
+      final line = (pos['line'] as num).toInt();
+      if (line == 99) {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else if (line == 98) {
+        send({'id': id, 'result': null});
+      } else {
+        send({
+          'id': id,
+          'result': {'range': rng(line, 7, line, 10), 'placeholder': 'Foo'},
+        });
+      }
+    case 'textDocument/rename':
+      final uri = (params['textDocument'] as Map)['uri'] as String;
+      final newName = params['newName'] as String;
+      final oldFile = Uri.parse(uri).toFilePath();
+      final dir = File(oldFile).parent.path;
+      final newUri = Uri.file('$dir/$newName.rs').toString();
+      send({
+        'id': id,
+        'result': {
+          'documentChanges': [
+            {
+              'textDocument': {'uri': uri, 'version': 1},
+              'edits': [
+                {'range': rng(0, 7, 0, 10), 'newText': newName},
+              ],
+            },
+            {'kind': 'rename', 'oldUri': uri, 'newUri': newUri},
+          ],
         },
       });
     case 'workspace/executeCommand':
@@ -1546,6 +1580,47 @@ int main(int argc, char **argv) {
           await lsp.codeActions('lib.rs', 'fn main() {}', const LspRange(LspPosition(99, 0), LspPosition(99, 0)), const []),
           isEmpty,
         );
+      } finally {
+        await lsp.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('textDocument/prepareRename（含 -32601 降级）与 textDocument/rename（含 RenameFile）', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_rename_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      File('${root.path}/Foo.rs').writeAsStringSync('struct Foo {}');
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        await lsp.didOpen('Foo.rs', 'struct Foo {}');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        final prep = await lsp.prepareRename('Foo.rs', 'struct Foo {}', 0, 8);
+        expect(prep.supported, isTrue);
+        expect(prep.canRename, isTrue);
+        expect(prep.placeholder, 'Foo');
+
+        // 不可重命名返回 null -> canRename = false
+        final denied = await lsp.prepareRename('Foo.rs', 'struct Foo {}', 98, 0);
+        expect(denied.canRename, isFalse);
+
+        // -32601 -> supported = false, canRename = true（平滑跳过）
+        final fallback = await lsp.prepareRename('Foo.rs', 'struct Foo {}', 99, 0);
+        expect(fallback.supported, isFalse);
+        expect(fallback.canRename, isTrue);
+
+        // rename 返回包含 RenameFile 的 documentChanges
+        final renamed = await lsp.rename('Foo.rs', 'struct Foo {}', 0, 8, 'Bar');
+        expect(renamed.edit, isNotNull);
+        final parsed = LspWorkspaceEdit.fromJson(renamed.edit!);
+        expect(parsed.operations.whereType<LspRenameFile>().length, 1);
       } finally {
         await lsp.dispose();
         await root.delete(recursive: true);

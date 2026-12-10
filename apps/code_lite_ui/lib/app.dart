@@ -34,6 +34,7 @@ import 'features/editor/editor_session_manager.dart';
 import 'features/editor/editor_view_widget.dart';
 import 'features/editor/lsp_overlay.dart' show EditorDiagnostic, diagnosticsCoveringRange;
 import 'features/editor/open_in_browser.dart';
+import 'features/editor/rename_symbol_dialog.dart';
 import 'features/editor/workspace_edit.dart';
 import 'features/git/branch_actions.dart';
 import 'features/git/branch_store.dart';
@@ -909,6 +910,14 @@ class _EditorRegion extends StatelessWidget {
             line: line,
             col: col,
           ),
+          onRenameSymbol: (path, controller) => renameSymbolInEditor(
+            context,
+            client: client,
+            sessions: sessions,
+            workspaceEdit: workspaceEdit,
+            path: path,
+            controller: controller,
+          ),
           onBeforeJump: sessions.recordJump,
           specialTabBuilder: (id) => _specialTab(context, id, workspace, sessions),
           specialTabTitle: _specialTitle,
@@ -1568,6 +1577,82 @@ Future<void> showIntentionActions(
       showNotice(context, res.failureReason ?? tr('执行操作失败', 'Failed to execute action'));
     }
   }
+}
+
+/// ⇧F6 重命名光标处的符号(IntelliJ 的 RenameElement,编辑器有焦点时):
+/// 无语言服务器直接提示「需要语言服务器」,不做纯文本替换;
+/// 先 `prepareRename`(-32601 时退回光标处标识符),弹框确认后 `textDocument/rename` 经 `WorkspaceEditApplier` 落地。
+Future<void> renameSymbolInEditor(
+  BuildContext context, {
+  required ApiClient client,
+  required EditorSessionManager sessions,
+  required WorkspaceEditApplier workspaceEdit,
+  required String path,
+  required CodeEditorController controller,
+}) async {
+  if (!client.hasReadyLspServerFor(path)) {
+    showNotice(context, tr('重命名符号需要语言服务器', 'Renaming symbols requires a language server'));
+    return;
+  }
+  final startVersion = controller.version;
+  await sessions.flushLspSync(path);
+  if (!context.mounted || controller.isDisposed) return;
+
+  final pos = controller.cursorPosition;
+  final prep = await client.lspPrepareRename(path, controller.text, pos.line, pos.col);
+  if (!context.mounted || controller.isDisposed) return;
+  if (controller.version != startVersion) {
+    showNotice(context, tr('文档已变更，已取消重命名', 'Document changed; rename cancelled'));
+    return;
+  }
+  if (!prep.canRename) {
+    showNotice(context, prep.errorMessage ?? tr('此处符号无法重命名', 'Cannot rename this element'));
+    return;
+  }
+
+  String? initialName = prep.placeholder;
+  if ((initialName == null || initialName.isEmpty) && prep.range != null) {
+    final r = prep.range!;
+    final lines = controller.lines;
+    if (r.start.line == r.end.line && r.start.line >= 0 && r.start.line < lines.length) {
+      final lineStr = lines[r.start.line];
+      final a = r.start.character.clamp(0, lineStr.length);
+      final b = r.end.character.clamp(a, lineStr.length);
+      if (b > a) initialName = lineStr.substring(a, b);
+    }
+  }
+  initialName ??= identifierAt(controller.text, pos.line, pos.col)?.name;
+  if (initialName == null || initialName.isEmpty) {
+    showNotice(context, tr('此处符号无法重命名', 'Cannot rename this element'));
+    return;
+  }
+
+  LspApplyEditResult? appliedResult;
+  final renamed = await showRenameSymbolDialog(
+    context,
+    currentName: initialName,
+    onRename: (newName) async {
+      if (controller.isDisposed || controller.version != startVersion) {
+        return tr('文档已变更，已取消重命名', 'Document changed; rename cancelled');
+      }
+      final res = await client.lspRename(path, controller.text, pos.line, pos.col, newName);
+      if (res.unsupported) {
+        return tr('当前语言服务器不支持重命名', 'Current language server does not support rename');
+      }
+      if (res.errorMessage != null) return res.errorMessage;
+      if (res.edit == null) return tr('未生成任何重命名修改', 'No rename edits returned');
+      final applied = await workspaceEdit.applyJson(res.edit!);
+      if (!applied.applied) {
+        return applied.failureReason ?? tr('应用重命名失败', 'Failed to apply rename');
+      }
+      appliedResult = applied;
+      return null;
+    },
+  );
+  if (renamed == null || appliedResult == null || !context.mounted) return;
+  final n = appliedResult!.editedCount;
+  final m = appliedResult!.editedFiles;
+  showNotice(context, tr('已重命名 $n 处，涉及 $m 个文件', 'Renamed $n occurrences in $m files'));
 }
 
 /// ⌘+悬停预探测:[path] 第 [line]:[col] 上的标识符是否可以跳到声明。

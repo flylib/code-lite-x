@@ -206,6 +206,14 @@ class ApiClient {
   Future<LspCodeAction?> lspResolveCodeAction(String path, LspCodeAction action) =>
       _lsp.resolveCodeAction(path, action);
 
+  /// 探测符号是否可重命名(`textDocument/prepareRename`)。
+  Future<LspPrepareRenameResult> lspPrepareRename(String path, String text, int line, int col) =>
+      _lsp.prepareRename(path, text, line, col);
+
+  /// 符号重命名(`textDocument/rename`)。
+  Future<LspRenameResult> lspRename(String path, String text, int line, int col, String newName) =>
+      _lsp.rename(path, text, line, col, newName);
+
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
 

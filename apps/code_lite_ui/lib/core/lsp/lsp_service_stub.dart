@@ -30,6 +30,8 @@ export 'lsp_common.dart'
         LspCommand,
         LspCodeAction,
         parseLspCodeActions,
+        LspPrepareRenameResult,
+        LspRenameResult,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -130,6 +132,12 @@ class LspService {
       const [];
 
   Future<LspCodeAction?> resolveCodeAction(String relPath, LspCodeAction action) async => null;
+
+  Future<LspPrepareRenameResult> prepareRename(String relPath, String text, int line, int col) async =>
+      const LspPrepareRenameResult(supported: false, canRename: false);
+
+  Future<LspRenameResult> rename(String relPath, String text, int line, int col, String newName) async =>
+      const LspRenameResult(unsupported: true);
 
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async => const [];
 
