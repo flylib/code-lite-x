@@ -101,6 +101,16 @@ class EditorViewWidget extends StatefulWidget {
   /// ⌘+悬停预探测:[line]:[col] 上的标识符是否可以跳到声明(用于画下划线与手形光标)。
   final Future<bool> Function(String path, CodeEditorController controller, int line, int col)? onCheckDeclaration;
 
+  /// 快速修复 / 意图操作(⌥⏎ 或悬停浮层「更多操作…」)。
+  final Future<void> Function(
+    String path,
+    CodeEditorController controller,
+    List<EditorDiagnostic> diagnostics,
+    Offset anchorGlobal, {
+    int? line,
+    int? col,
+  })? onShowCodeActions;
+
   /// 鼠标悬停触发文档的停顿时间(默认 500ms,测试里可调短)。
   final Duration hoverDelay;
 
@@ -140,6 +150,7 @@ class EditorViewWidget extends StatefulWidget {
     this.onGotoDeclaration,
     this.onHover,
     this.onCheckDeclaration,
+    this.onShowCodeActions,
     this.hoverDelay = const Duration(milliseconds: 500),
     this.cmdHoverDelay = const Duration(milliseconds: 150),
     this.onBeforeJump,
@@ -581,24 +592,31 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     });
   }
 
+  Offset _caretAnchorGlobal(CodeEditorController controller, String filePath, {required bool isPrimary, int? atLine, int? atCol}) {
+    final lines = controller.lines;
+    if (lines.isEmpty) return const Offset(120, 120);
+    final pos = atLine != null && atCol != null ? EditorPosition(atLine, atCol) : controller.cursorPosition;
+    final line = pos.line.clamp(0, lines.length - 1);
+    final lineText = lines[line];
+    final hl = _highlightFor(controller, filePath, lines);
+    final id = identifierAt(controller.text, line, pos.col);
+    final key = isPrimary ? _primaryCodeKey : _secondaryCodeKey;
+    final box = key.currentContext?.findRenderObject() as RenderBox?;
+    if (box != null && box.hasSize) {
+      final x = _padH + _xForCol(hl, line, lineText, id?.start ?? pos.col);
+      final row = controller.folds.rowOfLine(line);
+      final y = _padV + (row + 1) * _lineHeight;
+      return box.localToGlobal(Offset(x, y));
+    }
+    return const Offset(120, 120);
+  }
+
   void _showQuickDocumentation(CodeEditorController controller, String filePath, {required bool isPrimary}) {
     final pos = controller.cursorPosition;
     final lines = controller.lines;
     if (lines.isEmpty) return;
-    final hl = _highlightFor(controller, filePath, lines);
-    final lineText = lines[pos.line];
     final id = identifierAt(controller.text, pos.line, pos.col);
-    final key = isPrimary ? _primaryCodeKey : _secondaryCodeKey;
-    final box = key.currentContext?.findRenderObject() as RenderBox?;
-    Offset anchor;
-    if (box != null && box.hasSize) {
-      final x = _padH + _xForCol(hl, pos.line, lineText, id?.start ?? pos.col);
-      final row = controller.folds.rowOfLine(pos.line);
-      final y = _padV + (row + 1) * _lineHeight;
-      anchor = box.localToGlobal(Offset(x, y));
-    } else {
-      anchor = const Offset(120, 120);
-    }
+    final anchor = _caretAnchorGlobal(controller, filePath, isPrimary: isPrimary);
     final diags = isPrimary ? widget.diagnostics : (widget.secondaryTab?.diagnostics ?? const <EditorDiagnostic>[]);
     _showHoverAt(
       controller: controller,
@@ -610,6 +628,15 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
       diagnostics: diags,
       anchorGlobal: anchor,
     );
+  }
+
+  void _triggerCodeActions(CodeEditorController controller, String filePath, {required bool isPrimary, int? line, int? col}) {
+    final cb = widget.onShowCodeActions;
+    if (cb == null) return;
+    _dismissHoverPopup();
+    final diags = isPrimary ? widget.diagnostics : (widget.secondaryTab?.diagnostics ?? const <EditorDiagnostic>[]);
+    final anchor = _caretAnchorGlobal(controller, filePath, isPrimary: isPrimary, atLine: line, atCol: col);
+    cb(filePath, controller, diags, anchor, line: line, col: col);
   }
 
   Future<void> _showHoverAt({
@@ -648,6 +675,8 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     final left = anchorGlobal.dx.clamp(8.0, math.max(8.0, screen.width - maxW - 8.0)).toDouble();
     final showAbove = anchorGlobal.dy + 220 > screen.height && anchorGlobal.dy > 200;
 
+    final shortcutLabel = (widget.keymap ?? _defaultKeymap).labelOf(KeymapIds.showIntentionActions) ?? '⌥↩';
+    final isPrimary = controller == _controller;
     _hoverOverlay = OverlayEntry(
       builder: (_) => Positioned(
         left: left,
@@ -666,6 +695,12 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
             diagnostics: diags,
             markdown: doc.isEmpty ? null : doc,
             scheme: _appearance.colorScheme,
+            moreActionsLabel: widget.onShowCodeActions != null && diags.isNotEmpty
+                ? tr('更多操作… ($shortcutLabel)', 'More actions... ($shortcutLabel)')
+                : null,
+            onMoreActions: widget.onShowCodeActions != null && diags.isNotEmpty
+                ? () => _triggerCodeActions(controller, filePath, isPrimary: isPrimary, line: line, col: col)
+                : null,
             maxWidth: maxW,
             maxHeight: maxH,
           ),
@@ -1102,6 +1137,13 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
     if (_isShortcut(KeymapIds.quickJavaDoc, event)) {
       final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
       if (path != null) _showQuickDocumentation(controller, path, isPrimary: isPrimary);
+      return KeyEventResult.handled;
+    }
+
+    // 快速修复 / 意图操作(默认 Alt+Enter,IntelliJ 的 ShowIntentionActions)
+    if (widget.onShowCodeActions != null && _isShortcut(KeymapIds.showIntentionActions, event)) {
+      final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
+      if (path != null) _triggerCodeActions(controller, path, isPrimary: isPrimary);
       return KeyEventResult.handled;
     }
 

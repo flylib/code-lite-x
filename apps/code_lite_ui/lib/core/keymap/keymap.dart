@@ -93,6 +93,7 @@ abstract final class KeymapIds {
   static const find = 'Find';
   static const findNext = 'FindNext';
   static const findPrevious = 'FindPrevious';
+  static const showIntentionActions = 'ShowIntentionActions';
   static const rename = 'RenameElement';
 }
 
@@ -130,6 +131,7 @@ const List<KeymapAction> keymapActions = [
   KeymapAction(id: KeymapIds.find, titleZh: '在当前文件中查找', titleEn: 'Find', keymapGroup: KeymapGroup.editing, mac: ['meta F'], other: ['ctrl F']),
   KeymapAction(id: KeymapIds.findNext, titleZh: '查找下一个', titleEn: 'Find Next', keymapGroup: KeymapGroup.editing, mac: ['meta G'], other: ['F3']),
   KeymapAction(id: KeymapIds.findPrevious, titleZh: '查找上一个', titleEn: 'Find Previous', keymapGroup: KeymapGroup.editing, mac: ['shift meta G'], other: ['shift F3']),
+  KeymapAction(id: KeymapIds.showIntentionActions, titleZh: '显示上下文操作', titleEn: 'Show Context Actions', keymapGroup: KeymapGroup.editing, mac: ['alt ENTER'], other: ['alt ENTER']),
   KeymapAction(id: KeymapIds.rename, titleZh: '重命名', titleEn: 'Rename', keymapGroup: KeymapGroup.refactoring, mac: ['shift F6'], other: ['shift F6']),
 ];
 

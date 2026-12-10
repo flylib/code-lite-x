@@ -193,6 +193,19 @@ class ApiClient {
   /// 悬停文档(`textDocument/hover`);[line] / [col] 从 0 起。服务端未就绪或无文档返回 null。
   Future<LspHover?> lspHover(String path, String text, int line, int col) => _lsp.hover(path, text, line, col);
 
+  /// 快速修复 / 意图操作(`textDocument/codeAction`)。
+  Future<List<LspCodeAction>> lspCodeActions(
+    String path,
+    String text,
+    LspRange range,
+    List<Map<String, dynamic>> diagnostics,
+  ) =>
+      _lsp.codeActions(path, text, range, diagnostics);
+
+  /// 延迟解析 CodeAction(`codeAction/resolve`)。
+  Future<LspCodeAction?> lspResolveCodeAction(String path, LspCodeAction action) =>
+      _lsp.resolveCodeAction(path, action);
+
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
 

@@ -41,6 +41,9 @@ export 'lsp_common.dart'
         LspWorkspaceEdit,
         LspHover,
         parseLspHover,
+        LspCommand,
+        LspCodeAction,
+        parseLspCodeActions,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -625,6 +628,75 @@ class LspService {
         timeout: hoverTimeout,
       );
       return parseLspHover(result);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// textDocument/codeAction:获取 [range] 处的快速修复与意图操作。服务端未就绪 / -32601 返回空。
+  Future<List<LspCodeAction>> codeActions(
+    String relPath,
+    String text,
+    LspRange range,
+    List<Map<String, dynamic>> diagnostics,
+  ) async {
+    try {
+      if (_disposed || disabled) return const [];
+      final lang = languageIdFor(relPath);
+      if (lang == null) return const [];
+      final group = lspServerGroupFor(lang);
+      if (group == null) return const [];
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return const [];
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final result = await _request(
+        server,
+        'textDocument/codeAction',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'range': range.toJson(),
+          'context': {
+            'diagnostics': diagnostics,
+            'triggerKind': 1,
+          },
+        },
+        timeout: codeActionTimeout,
+      );
+      return parseLspCodeActions(result);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// codeAction/resolve:补全延迟计算的 `edit` / `command`。
+  Future<LspCodeAction?> resolveCodeAction(String relPath, LspCodeAction action) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final result = await _request(server, 'codeAction/resolve', action.raw, timeout: codeActionTimeout);
+      if (result is! Map) return null;
+      final map = Map<String, dynamic>.from(result);
+      final rawEdit = map['edit'];
+      final rawCmd = map['command'];
+      return LspCodeAction(
+        title: map['title'] as String? ?? action.title,
+        kind: map['kind'] as String? ?? action.kind,
+        isPreferred: map['isPreferred'] == true || action.isPreferred,
+        edit: rawEdit is Map ? Map<String, dynamic>.from(rawEdit) : action.edit,
+        command: rawCmd is Map ? LspCommand.fromJson(rawCmd) : action.command,
+        data: map['data'] ?? action.data,
+        raw: map,
+      );
     } catch (_) {
       return null;
     }

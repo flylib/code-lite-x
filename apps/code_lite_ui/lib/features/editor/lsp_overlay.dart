@@ -22,6 +22,9 @@ class EditorDiagnostic {
   /// LSP 的 DiagnosticTag:1 = Unnecessary(没用到的符号 / import),2 = Deprecated。
   final List<int> tags;
 
+  /// 服务端发来的原始 LSP Diagnostic JSON(`textDocument/codeAction` 的 context.diagnostics 需原样传回)。
+  final Map<String, dynamic>? raw;
+
   const EditorDiagnostic({
     required this.line,
     int? endLine,
@@ -32,6 +35,7 @@ class EditorDiagnostic {
     this.code,
     this.source,
     this.tags = const [],
+    this.raw,
   }) : endLine = endLine ?? line;
 
   factory EditorDiagnostic.fromJson(Map<String, dynamic> json) {
@@ -63,7 +67,24 @@ class EditorDiagnostic {
       code: json['code']?.toString(),
       source: json['source'] as String?,
       tags: [for (final t in (json['tags'] as List? ?? const [])) if (t is num) t.toInt()],
+      raw: Map<String, dynamic>.from(json),
     );
+  }
+
+  /// 供 `textDocument/codeAction` 传回服务端的 LSP Diagnostic 对象。
+  Map<String, dynamic> toLspJson() {
+    if (raw != null && raw!['range'] is Map) return raw!;
+    return {
+      'range': {
+        'start': {'line': line, 'character': colStart},
+        'end': {'line': endLine, 'character': colEnd},
+      },
+      'severity': severity,
+      'message': message,
+      if (code != null) 'code': code,
+      if (source != null) 'source': source,
+      if (tags.isNotEmpty) 'tags': tags,
+    };
   }
 
   /// 「没用到」:IntelliJ 把变量 / 字段 / import 的文字变灰,不画下划线,也不算警告。
@@ -171,6 +192,25 @@ List<EditorDiagnostic> diagnosticsAtPosition(
   }
   hits.sort((a, b) => a.severity.compareTo(b.severity));
   return hits;
+}
+
+/// 找出覆盖 [startLine]:[startCol]..[endLine]:[endCol] 范围的所有诊断(含 Unnecessary,
+/// 这样「移除未使用的 import / 变量」等快速修复也能带给语言服务器)。
+List<EditorDiagnostic> diagnosticsCoveringRange(
+  Iterable<EditorDiagnostic> diagnostics,
+  int startLine,
+  int startCol,
+  int endLine,
+  int endCol,
+) {
+  bool overlaps(EditorDiagnostic d) {
+    if (d.endLine < startLine || d.line > endLine) return false;
+    if (d.endLine == startLine && d.colEnd < startCol) return false;
+    if (d.line == endLine && d.colStart > endCol) return false;
+    return true;
+  }
+
+  return [for (final d in diagnostics) if (overlaps(d)) d];
 }
 
 /// 给一行的 [spans] 中 [start]..[end) 范围加上下划线与链接色(⌘+悬停可跳声明的视觉反馈)。

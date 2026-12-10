@@ -444,6 +444,93 @@ LspHover? parseLspHover(Object? raw) {
   return LspHover(markdown: parts.join('\n\n---\n\n'), range: range);
 }
 
+/// LSP Command(`{title, command, arguments?}`)。
+class LspCommand {
+  const LspCommand({required this.title, required this.command, this.arguments});
+
+  final String title;
+  final String command;
+  final List<Object?>? arguments;
+
+  factory LspCommand.fromJson(Map<Object?, Object?> json) => LspCommand(
+        title: json['title'] as String? ?? '',
+        command: json['command'] as String? ?? '',
+        arguments: json['arguments'] is List ? List<Object?>.from(json['arguments'] as List) : null,
+      );
+}
+
+/// LSP CodeAction(`textDocument/codeAction` 的一项)。
+class LspCodeAction {
+  const LspCodeAction({
+    required this.title,
+    this.kind,
+    this.isPreferred = false,
+    this.edit,
+    this.command,
+    this.data,
+    this.raw = const {},
+  });
+
+  final String title;
+  final String? kind;
+  final bool isPreferred;
+  final Map<String, dynamic>? edit;
+  final LspCommand? command;
+  final Object? data;
+  final Map<String, dynamic> raw;
+
+  bool get isQuickFix => kind == null || kind!.startsWith('quickfix');
+  bool get needsResolve => edit == null && data != null;
+}
+
+/// 解析 `textDocument/codeAction` 响应(兼容 `CodeAction` 与旧式 `Command`),
+/// 过滤已禁用项,并按 IntelliJ 习惯排序:首选快速修复 > 普通快速修复 > 重构 / 源码操作。
+List<LspCodeAction> parseLspCodeActions(Object? raw) {
+  if (raw is! List) return const [];
+  final out = <LspCodeAction>[];
+  for (final item in raw) {
+    if (item is! Map) continue;
+    final map = Map<String, dynamic>.from(item);
+    if (map['disabled'] != null) continue;
+    final title = map['title'] as String? ?? '';
+    if (title.isEmpty) continue;
+    // 旧式 Command:顶层直接带字符串 command
+    if (map['command'] is String) {
+      out.add(LspCodeAction(
+        title: title,
+        command: LspCommand.fromJson(map),
+        raw: map,
+      ));
+      continue;
+    }
+    final rawEdit = map['edit'];
+    final rawCmd = map['command'];
+    out.add(LspCodeAction(
+      title: title,
+      kind: map['kind'] as String?,
+      isPreferred: map['isPreferred'] == true,
+      edit: rawEdit is Map ? Map<String, dynamic>.from(rawEdit) : null,
+      command: rawCmd is Map ? LspCommand.fromJson(rawCmd) : null,
+      data: map['data'],
+      raw: map,
+    ));
+  }
+
+  int rank(LspCodeAction a) {
+    if (a.isPreferred && a.isQuickFix) return 0;
+    if (a.isQuickFix) return 1;
+    if (a.isPreferred) return 2;
+    return 3;
+  }
+
+  final indexed = [for (var i = 0; i < out.length; i++) (i, out[i])];
+  indexed.sort((a, b) {
+    final r = rank(a.$2).compareTo(rank(b.$2));
+    return r != 0 ? r : a.$1.compareTo(b.$1);
+  });
+  return [for (final e in indexed) e.$2];
+}
+
 /// 校验一组 [LspTextEdit] 并按「起点升序、终点升序、原始下标升序」排序。
 /// 发现逆序范围(`start > end`)或重叠范围时抛出 [FormatException]。
 ///

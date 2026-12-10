@@ -27,6 +27,9 @@ export 'lsp_common.dart'
         LspWorkspaceEdit,
         LspHover,
         parseLspHover,
+        LspCommand,
+        LspCodeAction,
+        parseLspCodeActions,
         validateAndSortTextEdits,
         applyTextEdits;
 
@@ -117,6 +120,16 @@ class LspService {
   Future<LspLocation?> definition(String relPath, String text, int line, int col) async => null;
 
   Future<LspHover?> hover(String relPath, String text, int line, int col) async => null;
+
+  Future<List<LspCodeAction>> codeActions(
+    String relPath,
+    String text,
+    LspRange range,
+    List<Map<String, dynamic>> diagnostics,
+  ) async =>
+      const [];
+
+  Future<LspCodeAction?> resolveCodeAction(String relPath, LspCodeAction action) async => null;
 
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async => const [];
 

@@ -12,6 +12,7 @@ import 'core/state/scopes.dart';
 import 'core/plugins/plugin_manager.dart';
 import 'core/state/settings_store.dart';
 import 'core/keymap/keymap.dart';
+import 'core/lsp/lsp.dart';
 import 'core/platform/workspace_io.dart' as io;
 import 'core/state/workspace_store.dart';
 import 'core/theme/app_icons.dart';
@@ -25,12 +26,15 @@ import 'features/build_tools/build_tools_panel.dart';
 import 'features/build_tools/build_tools_store.dart';
 import 'features/commit/commit_panel.dart';
 import 'features/commit/diff_tab.dart';
+import 'features/editor/code_actions_popup.dart';
 import 'features/editor/code_editor_controller.dart' show CodeEditorController, EditorPosition;
 import 'features/editor/editor_appearance.dart';
 import 'features/editor/disk_conflict_banner.dart';
 import 'features/editor/editor_session_manager.dart';
 import 'features/editor/editor_view_widget.dart';
+import 'features/editor/lsp_overlay.dart' show EditorDiagnostic, diagnosticsCoveringRange;
 import 'features/editor/open_in_browser.dart';
+import 'features/editor/workspace_edit.dart';
 import 'features/git/branch_actions.dart';
 import 'features/git/branch_store.dart';
 import 'features/git/git_log_store.dart';
@@ -303,7 +307,7 @@ class _Workbench extends StatelessWidget {
                                 children: [
                                   // 侧边工具窗:layout 决定显示哪个(上下两块各一个时拆分显示),workspace 提供数据。
                                   _sideDock(ToolSide.left, layout, workspace, sessions),
-                                  Expanded(child: Island(child: _EditorRegion(client: client, gitLog: gitLog, prs: prs, make: make, plugins: plugins, browsers: browsers, keymap: settings.keymap))),
+                                  Expanded(child: Island(child: _EditorRegion(client: client, workspaceEdit: manager.active.workspaceEdit, gitLog: gitLog, prs: prs, make: make, plugins: plugins, browsers: browsers, keymap: settings.keymap))),
                                   _sideDock(ToolSide.right, layout, workspace, sessions),
                                 ],
                               ),
@@ -792,9 +796,10 @@ class _Workbench extends StatelessWidget {
 /// 编辑区。只订阅会话层 —— 换标签、分屏会重建这里,
 /// 但项目树、底部日志、右侧面板不动。
 class _EditorRegion extends StatelessWidget {
-  const _EditorRegion({required this.client, required this.gitLog, required this.prs, required this.make, required this.plugins, required this.browsers, this.keymap});
+  const _EditorRegion({required this.client, required this.workspaceEdit, required this.gitLog, required this.prs, required this.make, required this.plugins, required this.browsers, this.keymap});
 
   final ApiClient client;
+  final WorkspaceEditApplier workspaceEdit;
 
   /// 编辑区里的快捷键(复制行等)按它算。
   final KeymapStore? keymap;
@@ -892,6 +897,18 @@ class _EditorRegion extends StatelessWidget {
           },
           onCheckDeclaration: (path, controller, line, col) =>
               canJumpToDeclaration(client, workspace, sessions, path, controller.text, line, col),
+          onShowCodeActions: (path, controller, diagnostics, anchorGlobal, {line, col}) => showIntentionActions(
+            context,
+            client: client,
+            sessions: sessions,
+            workspaceEdit: workspaceEdit,
+            path: path,
+            controller: controller,
+            diagnostics: diagnostics,
+            anchorGlobal: anchorGlobal,
+            line: line,
+            col: col,
+          ),
           onBeforeJump: sessions.recordJump,
           specialTabBuilder: (id) => _specialTab(context, id, workspace, sessions),
           specialTabTitle: _specialTitle,
@@ -1453,6 +1470,104 @@ Future<(DeclarationTarget?, ({String name, int start, int end})?)> _resolveDecla
     },
   );
   return (target, id);
+}
+
+int _codeActionSerial = 0;
+
+/// ⌥⏎ 快速修复 / 意图操作(IntelliJ 的 ShowIntentionActions):
+/// 请求 `textDocument/codeAction`,弹窗供用户选(快速修复在前,支持打字过滤),
+/// 按需 `codeAction/resolve` 再落地 `edit` 与 `command`。等待期间文档版本变了则整体丢弃。
+Future<void> showIntentionActions(
+  BuildContext context, {
+  required ApiClient client,
+  required EditorSessionManager sessions,
+  required WorkspaceEditApplier workspaceEdit,
+  required String path,
+  required CodeEditorController controller,
+  required List<EditorDiagnostic> diagnostics,
+  required Offset anchorGlobal,
+  int? line,
+  int? col,
+}) async {
+  final serial = ++_codeActionSerial;
+  final startVersion = controller.version;
+  await sessions.flushLspSync(path);
+  if (!context.mounted || serial != _codeActionSerial || controller.isDisposed) return;
+
+  final LspRange range;
+  if (line != null && col != null) {
+    final p = LspPosition(line, col);
+    range = LspRange(p, p);
+  } else if (controller.hasSelection) {
+    final sel = controller.selection;
+    range = LspRange(LspPosition(sel.start.line, sel.start.col), LspPosition(sel.end.line, sel.end.col));
+  } else {
+    final p = LspPosition(controller.cursorPosition.line, controller.cursorPosition.col);
+    range = LspRange(p, p);
+  }
+
+  final covering = diagnosticsCoveringRange(
+    diagnostics,
+    range.start.line,
+    range.start.character,
+    range.end.line,
+    range.end.character,
+  );
+  final actions = await client.lspCodeActions(
+    path,
+    controller.text,
+    range,
+    [for (final d in covering) d.toLspJson()],
+  );
+  if (!context.mounted || serial != _codeActionSerial || controller.isDisposed) return;
+  if (controller.version != startVersion) {
+    showNotice(context, tr('文档已变更，已取消操作', 'Document changed; action cancelled'));
+    return;
+  }
+  if (actions.isEmpty) {
+    showNotice(context, tr('此处没有可用的快速修复', 'No context actions available here'));
+    return;
+  }
+
+  final chosen = await showCodeActionsPopup(
+    context,
+    actions: actions,
+    anchorGlobal: anchorGlobal,
+    lineHeight: sessions.appearance.lineHeight,
+  );
+  if (chosen == null || !context.mounted || controller.isDisposed) return;
+  if (controller.version != startVersion) {
+    showNotice(context, tr('文档已变更，已取消应用操作', 'Document changed; action cancelled'));
+    return;
+  }
+
+  var resolved = chosen;
+  if (chosen.needsResolve) {
+    final r = await client.lspResolveCodeAction(path, chosen);
+    if (!context.mounted || controller.isDisposed) return;
+    if (controller.version != startVersion) {
+      showNotice(context, tr('文档已变更，已取消应用操作', 'Document changed; action cancelled'));
+      return;
+    }
+    if (r != null) resolved = r;
+  }
+
+  if (resolved.edit != null) {
+    final res = await workspaceEdit.applyJson(resolved.edit!);
+    if (!context.mounted) return;
+    if (!res.applied) {
+      showNotice(context, res.failureReason ?? tr('应用快速修复失败', 'Failed to apply quick fix'));
+      return;
+    }
+  }
+  if (resolved.command != null) {
+    final cmd = resolved.command!;
+    final res = await client.lspExecuteCommand(cmd.command, cmd.arguments, path: path);
+    if (!context.mounted) return;
+    if (res != null && !res.applied) {
+      showNotice(context, res.failureReason ?? tr('执行操作失败', 'Failed to execute action'));
+    }
+  }
 }
 
 /// ⌘+悬停预探测:[path] 第 [line]:[col] 上的标识符是否可以跳到声明。

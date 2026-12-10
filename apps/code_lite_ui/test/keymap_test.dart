@@ -68,11 +68,13 @@ void main() {
         KeymapIds.find: '⌘F',
         KeymapIds.findNext: '⌘G',
         KeymapIds.findPrevious: '⇧⌘G',
+        KeymapIds.showIntentionActions: '⌥↩',
         KeymapIds.rename: '⇧F6',
         KeymapIds.problems: '⌘6',
       });
       expect(KeymapStore(mac: false).labelOf(KeymapIds.rename), 'Shift+F6');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.quickJavaDoc), 'Ctrl+Q');
+      expect(KeymapStore(mac: false).labelOf(KeymapIds.showIntentionActions), 'Alt+Enter');
       expect(keymapActionById(KeymapIds.rename)!.group, '重构');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.find), 'Ctrl+F');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.findNext), 'F3');

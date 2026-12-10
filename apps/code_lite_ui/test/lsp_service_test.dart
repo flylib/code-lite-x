@@ -110,6 +110,7 @@ void handle(Map msg) {
             'textDocumentSync': args.contains('--incremental') ? {'openClose': true, 'change': 2} : 1,
             'documentSymbolProvider': true,
             'hoverProvider': true,
+            'codeActionProvider': {'resolveProvider': true},
             'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
@@ -184,6 +185,38 @@ void handle(Map msg) {
           },
         });
       }
+    case 'textDocument/codeAction':
+      final uri = (params['textDocument'] as Map)['uri'] as String;
+      final range = params['range'] as Map;
+      final startLine = ((range['start'] as Map)['line'] as num).toInt();
+      if (startLine == 99) {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else {
+        send({
+          'id': id,
+          'result': [
+            {'title': 'Extract helper', 'kind': 'refactor.extract', 'data': {'uri': uri, 'kind': 'extract'}},
+            {'title': 'Disabled action', 'kind': 'quickfix', 'disabled': {'reason': 'n/a'}},
+            {'title': 'Fix typo', 'kind': 'quickfix', 'isPreferred': true, 'data': {'uri': uri, 'kind': 'fix'}},
+          ],
+        });
+      }
+    case 'codeAction/resolve':
+      final data = params['data'] as Map?;
+      final uri = data?['uri'] as String? ?? '';
+      send({
+        'id': id,
+        'result': {
+          ...params,
+          'edit': {
+            'changes': {
+              uri: [
+                {'range': rng(0, 0, 0, 0), 'newText': '// fixed\n'},
+              ],
+            },
+          },
+        },
+      });
     case 'workspace/executeCommand':
       final cmd = params['command'] as String? ?? '';
       final cmdArgs = (params['arguments'] as List?) ?? const [];
@@ -1473,6 +1506,46 @@ int main(int argc, char **argv) {
 
         // -32601 平滑降级返回 null
         expect(await lsp.hover('lib.rs', 'fn main() {}', 99, 0), isNull);
+      } finally {
+        await lsp.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('textDocument/codeAction 排序与 codeAction/resolve 补全 edit', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_code_action_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        await lsp.didOpen('lib.rs', 'fn main() {}');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        final actions = await lsp.codeActions(
+          'lib.rs',
+          'fn main() {}',
+          const LspRange(LspPosition(0, 0), LspPosition(0, 0)),
+          const [],
+        );
+        expect(actions.map((a) => a.title).toList(), ['Fix typo', 'Extract helper']);
+        expect(actions.first.needsResolve, isTrue);
+
+        final resolved = await lsp.resolveCodeAction('lib.rs', actions.first);
+        expect(resolved?.edit, isNotNull);
+        final wsEdit = LspWorkspaceEdit.fromJson(resolved!.edit!);
+        expect(wsEdit.changes, isNotEmpty);
+
+        // -32601 平滑降级返回空列表
+        expect(
+          await lsp.codeActions('lib.rs', 'fn main() {}', const LspRange(LspPosition(99, 0), LspPosition(99, 0)), const []),
+          isEmpty,
+        );
       } finally {
         await lsp.dispose();
         await root.delete(recursive: true);
