@@ -53,6 +53,7 @@ void main() {
         KeymapIds.switcher: '⌃⇥',
         KeymapIds.searchEverywhere: null,
         KeymapIds.gotoDeclaration: '⌘B',
+        KeymapIds.showUsages: '⌥⌘F7',
         KeymapIds.quickJavaDoc: 'F1',
         KeymapIds.gotoLine: '⌘L',
         KeymapIds.back: '⌘[',
@@ -77,6 +78,7 @@ void main() {
       expect(KeymapStore(mac: false).labelOf(KeymapIds.quickJavaDoc), 'Ctrl+Q');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.showIntentionActions), 'Alt+Enter');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.reformatCode), 'Ctrl+Alt+L');
+      expect(KeymapStore(mac: false).labelOf(KeymapIds.showUsages), 'Ctrl+Alt+F7');
       expect(keymapActionById(KeymapIds.rename)!.group, '重构');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.find), 'Ctrl+F');
       expect(KeymapStore(mac: false).labelOf(KeymapIds.findNext), 'F3');

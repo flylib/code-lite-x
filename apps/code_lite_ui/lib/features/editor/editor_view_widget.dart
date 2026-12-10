@@ -95,6 +95,9 @@ class EditorViewWidget extends StatefulWidget {
   /// 转到声明(⌘B / ⌘+单击):[path] 是这个面板的文件,光标在 [controller] 里。
   final void Function(String path, CodeEditorController controller)? onGotoDeclaration;
 
+  /// 显示用法(⌥⌘F7 / Ctrl+Alt+F7):[path] 是这个面板的文件,光标在 [controller] 里。
+  final void Function(String path, CodeEditorController controller)? onShowUsages;
+
   /// 悬停文档(`textDocument/hover` / F1 快速文档):服务端没起来或没有文档返回 null。
   final Future<LspHover?> Function(String path, CodeEditorController controller, int line, int col)? onHover;
 
@@ -154,6 +157,7 @@ class EditorViewWidget extends StatefulWidget {
     this.onShowInHistory,
     this.onCopyReference,
     this.onGotoDeclaration,
+    this.onShowUsages,
     this.onHover,
     this.onCheckDeclaration,
     this.onShowCodeActions,
@@ -1138,6 +1142,14 @@ class _EditorViewWidgetState extends State<EditorViewWidget> with WidgetsBinding
       _dismissHoverPopup();
       final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
       if (path != null) widget.onGotoDeclaration!(path, controller);
+      return KeyEventResult.handled;
+    }
+
+    // 显示用法(默认 ⌥⌘F7 / Ctrl+Alt+F7,IntelliJ 的 ShowUsages)
+    if (widget.onShowUsages != null && _isShortcut(KeymapIds.showUsages, event)) {
+      _dismissHoverPopup();
+      final path = isPrimary ? widget.activeFile : widget.secondaryTab?.filePath;
+      if (path != null) widget.onShowUsages!(path, controller);
       return KeyEventResult.handled;
     }
 

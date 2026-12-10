@@ -228,6 +228,16 @@ class ApiClient {
   }) =>
       _lsp.rangeFormatting(path, text, range, tabSize: tabSize, insertSpaces: insertSpaces);
 
+  /// 查找用法(`textDocument/references`)。
+  Future<List<LspLocation>?> lspReferences(
+    String path,
+    String text,
+    int line,
+    int col, {
+    bool includeDeclaration = false,
+  }) =>
+      _lsp.references(path, text, line, col, includeDeclaration: includeDeclaration);
+
   /// 工作区符号(语言服务器的 workspace/symbol):Search Everywhere 的「类」「符号」用。
   Future<List<LspWorkspaceSymbol>> lspWorkspaceSymbols(String query) => _lsp.workspaceSymbols(query);
 

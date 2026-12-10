@@ -35,6 +35,7 @@ import 'features/editor/editor_view_widget.dart';
 import 'features/editor/lsp_overlay.dart' show EditorDiagnostic, diagnosticsCoveringRange;
 import 'features/editor/open_in_browser.dart';
 import 'features/editor/rename_symbol_dialog.dart';
+import 'features/editor/usages_popup.dart';
 import 'features/editor/workspace_edit.dart';
 import 'features/git/branch_actions.dart';
 import 'features/git/branch_store.dart';
@@ -512,6 +513,11 @@ class _Workbench extends StatelessWidget {
         final tab = sessions.activeTab;
         if (tab != null) gotoDeclaration(context, client, context.workspaceRead, sessions, tab.filePath, tab.controller);
       },
+      KeymapIds.showUsages: () {
+        final sessions = context.sessionRead;
+        final tab = sessions.activeTab;
+        if (tab != null) showUsagesAtCaret(context, client, context.workspaceRead, sessions, tab.filePath, tab.controller);
+      },
       KeymapIds.back: () => _goBackOrForward(context, back: true),
       KeymapIds.forward: () => _goBackOrForward(context, back: false),
       KeymapIds.copyReference: () {
@@ -892,6 +898,7 @@ class _EditorRegion extends StatelessWidget {
           onShowInHistory: (hash, path) => _showInHistory(context, hash, path),
           onCopyReference: (path, controller) => copyReferenceToClipboard(context, client, workspace, sessions, path, controller),
           onGotoDeclaration: (path, controller) => gotoDeclaration(context, client, workspace, sessions, path, controller),
+          onShowUsages: (path, controller) => showUsagesAtCaret(context, client, workspace, sessions, path, controller),
           onHover: (path, controller, line, col) async {
             await sessions.flushLspSync(path);
             return client.lspHover(path, controller.text, line, col);
@@ -1724,13 +1731,100 @@ Future<bool> canJumpToDeclaration(
   if (target == null || id == null) return false;
   final same = absoluteFilePath(root, target.path) == absoluteFilePath(root, path);
   if (same && target.line == line && target.col <= id.end && id.start <= target.col + id.name.length) {
-    return false;
+    // 光标已在声明处:有语言服务器时 ⌘+单击可弹用法列表(同 IntelliJ)
+    return client.hasReadyLspServerFor(path);
   }
   return true;
 }
 
+/// 显示用法(IntelliJ 的 ShowUsages,⌥⌘F7 / Ctrl+Alt+F7,以及 ⌘B 落在声明处时):
+/// 调 `textDocument/references(includeDeclaration: false)`,只有一处直接跳,多处弹列表;
+/// 跳走前记下位置,⌘[ 能回来。
+Future<void> showUsagesAtCaret(
+  BuildContext context,
+  ApiClient client,
+  WorkspaceStore workspace,
+  EditorSessionManager sessions,
+  String path,
+  CodeEditorController controller, {
+  String? fallbackNoticeWhenNoServer,
+}) async {
+  final root = workspace.rootPath;
+  if (root == null) return;
+  final text = controller.text;
+  final pos = controller.cursorPosition;
+  final id = identifierAt(text, pos.line, pos.col);
+  if (id == null) return;
+
+  await sessions.flushLspSync(path);
+  if (!context.mounted || controller.isDisposed) return;
+
+  final refs = await client.lspReferences(path, controller.text, pos.line, pos.col, includeDeclaration: false);
+  if (!context.mounted) return;
+  if (refs == null) {
+    showNotice(context, fallbackNoticeWhenNoServer ?? tr('查找用法需要语言服务器', 'Show Usages requires a language server'));
+    return;
+  }
+  if (refs.isEmpty) {
+    showNotice(context, tr('找不到 ${id.name} 的用法', 'No usages found for ${id.name}'));
+    return;
+  }
+
+  String? tabFor(String p) {
+    final abs = absoluteFilePath(root, p);
+    for (final t in sessions.openPaths) {
+      if (!sessions.isSpecialTab(t) && absoluteFilePath(root, t) == abs) return t;
+    }
+    return null;
+  }
+
+  Future<void> jumpTo(String targetPath, int line, int col) async {
+    sessions.recordJump();
+    final open = tabFor(targetPath) ?? absoluteFilePath(root, targetPath);
+    await openFileAt(workspace, sessions, open, line, col);
+  }
+
+  if (refs.length == 1) {
+    final only = refs.single;
+    await jumpTo(only.path, only.line, only.col);
+    return;
+  }
+
+  // 为每处引用取所在行代码(同一文件只读一次;已打开的标签直接读缓冲区)
+  final linesCache = <String, List<String>>{};
+  Future<List<String>> linesOf(String rel) async {
+    final cached = linesCache[rel];
+    if (cached != null) return cached;
+    final open = tabFor(rel);
+    if (open != null) {
+      final tab = sessions.tabs[open];
+      if (tab != null) return linesCache[rel] = tab.controller.lines;
+    }
+    final res = await client.fetchFile(rel);
+    final content = res['status'] == 'ok' ? (res['content'] as String? ?? '') : '';
+    return linesCache[rel] = content.split('\n');
+  }
+
+  final entries = <UsageEntry>[];
+  for (final loc in refs) {
+    final ls = await linesOf(loc.path);
+    final snippet = loc.line >= 0 && loc.line < ls.length ? ls[loc.line] : '';
+    entries.add(UsageEntry(path: loc.path, line: loc.line, col: loc.col, lineText: snippet));
+  }
+  if (!context.mounted) return;
+
+  final picked = await showUsagesPopup(
+    context,
+    symbolName: id.name,
+    usages: entries,
+    scheme: sessions.appearance.colorScheme,
+  );
+  if (picked == null || !context.mounted) return;
+  await jumpTo(picked.path, picked.line, picked.col);
+}
+
 /// 转到声明(IntelliJ 的 ⌘B / ⌘+单击):先问语言服务器,没有就按大纲、当前文件里的声明、同名源文件找
-/// (见 [findDeclaration])。跳走前记下位置,⌘[ 回来。找不到在右下角说一声。
+/// (见 [findDeclaration])。光标已在声明处时转而查找用法;跳走前记下位置,⌘[ 回来。找不到在右下角说一声。
 Future<void> gotoDeclaration(
   BuildContext context,
   ApiClient client,
@@ -1752,7 +1846,15 @@ Future<void> gotoDeclaration(
   }
   final same = absoluteFilePath(root, target.path) == absoluteFilePath(root, path);
   if (same && target.line == pos.line && target.col <= id.end && id.start <= target.col + id.name.length) {
-    showNotice(context, tr('已经在声明处: ${id.name}', 'Already at the declaration: ${id.name}'));
+    await showUsagesAtCaret(
+      context,
+      client,
+      workspace,
+      sessions,
+      path,
+      controller,
+      fallbackNoticeWhenNoServer: tr('已经在声明处: ${id.name}', 'Already at the declaration: ${id.name}'),
+    );
     return;
   }
   String? tabFor(String p) {

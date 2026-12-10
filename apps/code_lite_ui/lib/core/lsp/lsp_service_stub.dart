@@ -151,6 +151,15 @@ class LspService {
   }) async =>
       null;
 
+  Future<List<LspLocation>?> references(
+    String relPath,
+    String text,
+    int line,
+    int col, {
+    bool includeDeclaration = false,
+  }) async =>
+      null;
+
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async => const [];
 
   Future<LspApplyEditResult?> executeCommand(

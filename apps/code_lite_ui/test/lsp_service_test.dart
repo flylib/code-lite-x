@@ -114,6 +114,7 @@ void handle(Map msg) {
             'renameProvider': {'prepareProvider': true},
             'documentFormattingProvider': true,
             'documentRangeFormattingProvider': true,
+            'referencesProvider': true,
             'executeCommandProvider': {'commands': ['test.checkCaps', 'test.applyEdit']},
           },
           'serverInfo': {'name': 'fake'},
@@ -275,6 +276,24 @@ void handle(Map msg) {
           {'range': range, 'newText': 'formatted_range'},
         ],
       });
+    case 'textDocument/references':
+      final uri = (params['textDocument'] as Map)['uri'] as String;
+      final pos = params['position'] as Map;
+      final line = (pos['line'] as num).toInt();
+      if (line == 99) {
+        send({'id': id, 'error': {'code': -32601, 'message': 'Method not found'}});
+      } else {
+        final otherUri = Uri.file('$rootPath/other.rs').toString();
+        send({
+          'id': id,
+          'result': [
+            {'uri': uri, 'range': rng(2, 4, 2, 10)},
+            {'uri': otherUri, 'range': rng(5, 8, 5, 14)},
+            // 重复条目应被去重
+            {'uri': uri, 'range': rng(2, 4, 2, 10)},
+          ],
+        });
+      }
     case 'workspace/executeCommand':
       final cmd = params['command'] as String? ?? '';
       final cmdArgs = (params['arguments'] as List?) ?? const [];
@@ -1681,6 +1700,36 @@ int main(int argc, char **argv) {
 
         // -32601 平滑降级返回 null
         expect(await lsp.formatting('lib.rs', 'fn main{\n;\n}', tabSize: 99), isNull);
+      } finally {
+        await lsp.dispose();
+        await root.delete(recursive: true);
+      }
+    });
+
+    test('textDocument/references 返回去重的工作区引用列表，-32601 返回 null', () async {
+      final root = await Directory.systemTemp.createTemp('lsp_refs_');
+      final serverFile = File('${root.path}/fake_server.dart')..writeAsStringSync(_fakeServer);
+      final dartBin = _findDart()!;
+      final lsp = LspService(
+        root.path,
+        serverOverrides: {
+          'rust': [dartBin, serverFile.path],
+        },
+      );
+      try {
+        await lsp.didOpen('lib.rs', 'fn helper() {}\nfn main() {\n    helper();\n}');
+        final st = await _waitFor(() => _serverStatus(lsp), (s) => s['initialized'] == true);
+        expect(st['initialized'], isTrue);
+
+        final refs = await lsp.references('lib.rs', 'fn helper() {}\nfn main() {\n    helper();\n}', 0, 4);
+        expect(refs, isNotNull);
+        expect(refs!.map((l) => '${l.path}:${l.line}:${l.col}').toList(), [
+          'lib.rs:2:4',
+          'other.rs:5:8',
+        ]);
+
+        // -32601 平滑降级返回 null
+        expect(await lsp.references('lib.rs', 'fn helper() {}', 99, 0), isNull);
       } finally {
         await lsp.dispose();
         await root.delete(recursive: true);

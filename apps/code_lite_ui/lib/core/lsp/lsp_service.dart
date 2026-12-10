@@ -906,6 +906,65 @@ class LspService {
     }
   }
 
+  /// textDocument/references:查找光标处符号在工作区内的全部引用。
+  /// 服务端未就绪 / -32601 / 超时返回 null;没有引用返回空列表。
+  Future<List<LspLocation>?> references(
+    String relPath,
+    String text,
+    int line,
+    int col, {
+    bool includeDeclaration = false,
+  }) async {
+    try {
+      if (_disposed || disabled) return null;
+      final lang = languageIdFor(relPath);
+      if (lang == null) return null;
+      final group = lspServerGroupFor(lang);
+      if (group == null) return null;
+      final server = _servers[group];
+      if (server == null || server.fallback || server.ready == null) return null;
+      final doc = _docs[relPath];
+      if (doc == null) {
+        await didOpen(relPath, text);
+      } else if (doc.text != text) {
+        await didChange(relPath, text);
+      }
+      final rpc = await _requestWithError(
+        server,
+        'textDocument/references',
+        {
+          'textDocument': {'uri': _uriFor(relPath)},
+          'position': {'line': line, 'character': col},
+          'context': {'includeDeclaration': includeDeclaration},
+        },
+        timeout: referencesTimeout,
+      );
+      if (rpc.hasError || rpc.timedOut) return null;
+      if (rpc.result == null) return const [];
+      if (rpc.result is! List) return null;
+      final seen = <String>{};
+      final out = <LspLocation>[];
+      for (final item in rpc.result as List) {
+        if (item is! Map) continue;
+        final uri = item['uri'] as String?;
+        final range = item['range'] as Map?;
+        final start = range?['start'] as Map?;
+        if (uri == null || start == null) continue;
+        final rel = _relFromUri(uri);
+        if (rel == null) continue;
+        final l = (start['line'] as num?)?.toInt() ?? 0;
+        final c = (start['character'] as num?)?.toInt() ?? 0;
+        final key = '$rel:$l:$c';
+        if (seen.add(key)) {
+          out.add(LspLocation(rel, l, c));
+        }
+      }
+      return out;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// workspace/symbol:问所有在跑的语言服务器,只留工作区里的结果。没有服务端时返回空。
   Future<List<LspWorkspaceSymbol>> workspaceSymbols(String query) async {
     if (_disposed || query.trim().isEmpty) return const [];
